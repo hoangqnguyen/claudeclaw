@@ -61,7 +61,7 @@ export async function getSession(
   return null;
 }
 
-/** Save a session ID obtained from Claude Code's output. */
+/** Save a session ID obtained from Codex output. */
 export async function createSession(sessionId: string, agentName?: string): Promise<void> {
   await saveSession({
     sessionId,
@@ -77,7 +77,7 @@ export async function peekSession(agentName?: string): Promise<GlobalSession | n
   return await loadSession(agentName);
 }
 
-/** Increment the turn counter after a successful Claude invocation. */
+/** Increment the turn counter after a successful Codex invocation. */
 export async function incrementTurn(agentName?: string): Promise<number> {
   const existing = await loadSession(agentName);
   if (!existing) return 0;
@@ -87,7 +87,7 @@ export async function incrementTurn(agentName?: string): Promise<number> {
   return existing.turnCount;
 }
 
-/** Increment the message counter for rotation tracking. Call once per actual Claude invocation, not on reads. */
+/** Increment the message counter for rotation tracking. Call once per actual Codex invocation, not on reads. */
 export async function incrementMessageCount(agentName?: string): Promise<void> {
   const existing = await loadSession(agentName);
   if (!existing) return;

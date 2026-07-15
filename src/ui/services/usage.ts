@@ -5,9 +5,6 @@ import { findSessionJsonlPath } from "../../sessionFiles";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-// Pricing per million tokens (Sonnet 4.6 defaults)
-const PRICING = { input: 3.0, output: 15.0, cacheRead: 0.30, cacheWrite: 3.75 };
-
 export interface SessionUsage {
   sessionId: string;
   label: string;
@@ -23,12 +20,9 @@ export interface SessionUsage {
 }
 
 function calcCost(tokens: Pick<SessionUsage, "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens">): number {
-  return (
-    tokens.inputTokens * PRICING.input +
-    tokens.outputTokens * PRICING.output +
-    tokens.cacheReadTokens * PRICING.cacheRead +
-    tokens.cacheWriteTokens * PRICING.cacheWrite
-  ) / 1_000_000;
+  // Codex may use subscription access or different API models; a fixed estimate is misleading.
+  void tokens;
+  return 0;
 }
 
 async function parseJSONLUsage(sessionId: string): Promise<Pick<SessionUsage, "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens">> {
@@ -46,6 +40,15 @@ async function parseJSONLUsage(sessionId: string): Promise<Pick<SessionUsage, "i
       if (!line.trim()) continue;
       try {
         const entry = JSON.parse(line);
+        if (entry.type === "event_msg" && entry.payload?.type === "token_count") {
+          const u = entry.payload.info?.total_token_usage;
+          if (u) {
+            result.inputTokens = u.input_tokens ?? result.inputTokens;
+            result.outputTokens = u.output_tokens ?? result.outputTokens;
+            result.cacheReadTokens = u.cached_input_tokens ?? result.cacheReadTokens;
+          }
+          continue;
+        }
         if (entry.type !== "assistant") continue;
         const msgId: string | undefined = entry.message?.id;
         if (msgId) {

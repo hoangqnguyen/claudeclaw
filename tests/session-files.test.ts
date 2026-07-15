@@ -5,67 +5,58 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   findSessionJsonlPath,
-  getClaudeProjectDir,
-  sanitizeProjectSlug,
+  getCodexHome,
+  getCodexSessionsDir,
+  listCodexSessionFiles,
 } from "../src/sessionFiles.ts";
 
 const SESSION_ID = "11111111-1111-4111-8111-111111111111";
 
 let fakeHome = "";
-let previousHome: string | undefined;
+let previousCodexHome: string | undefined;
 
 beforeEach(() => {
   fakeHome = join(tmpdir(), `claudeclaw-session-files-${Date.now()}`);
-  mkdirSync(join(fakeHome, ".claude", "projects"), { recursive: true });
-  previousHome = process.env.HOME;
-  process.env.HOME = fakeHome;
+  previousCodexHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = fakeHome;
+  mkdirSync(join(fakeHome, "sessions", "2026", "07", "14"), { recursive: true });
 });
 
 afterEach(() => {
-  if (previousHome === undefined) delete process.env.HOME;
-  else process.env.HOME = previousHome;
+  if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+  else process.env.CODEX_HOME = previousCodexHome;
   rmSync(fakeHome, { recursive: true, force: true });
 });
 
 describe("sessionFiles", () => {
-  it("sanitizeProjectSlug matches Claude Code directory rules", () => {
-    assert.equal(sanitizeProjectSlug("/home/claw/newsletter"), "-home-claw-newsletter");
-    assert.equal(sanitizeProjectSlug("C:\\Users\\claw\\project"), "C:-Users-claw-project");
+  it("resolves CODEX_HOME session storage", () => {
+    assert.equal(getCodexHome(), fakeHome);
+    assert.equal(getCodexSessionsDir(), join(fakeHome, "sessions"));
   });
 
-  it("getClaudeProjectDir uses sanitized cwd under HOME", () => {
-    const cwd = "/home/claw/my.project";
-    assert.equal(
-      getClaudeProjectDir(cwd),
-      join(fakeHome, ".claude", "projects", sanitizeProjectSlug(cwd)),
+  it("finds a rollout by the UUID embedded in its filename", () => {
+    const expected = join(
+      fakeHome,
+      "sessions",
+      "2026",
+      "07",
+      "14",
+      `rollout-2026-07-14T12-00-00-${SESSION_ID}.jsonl`,
     );
+    writeFileSync(expected, '{"type":"session_meta"}\n', "utf8");
+    assert.equal(findSessionJsonlPath(SESSION_ID), expected);
+    assert.equal(listCodexSessionFiles()[0]?.id, SESSION_ID);
   });
 
-  it("findSessionJsonlPath prefers cwd project dir", () => {
-    const cwd = "/home/claw/newsletter";
-    const projectDir = join(fakeHome, ".claude", "projects", sanitizeProjectSlug(cwd));
-    mkdirSync(projectDir, { recursive: true });
-    const expected = join(projectDir, `${SESSION_ID}.jsonl`);
-    writeFileSync(expected, '{"type":"user"}\n', "utf8");
-
-    const otherDir = join(fakeHome, ".claude", "projects", "-other-project");
-    mkdirSync(otherDir, { recursive: true });
-    writeFileSync(join(otherDir, `${SESSION_ID}.jsonl`), '{"type":"user"}\n', "utf8");
-
-    assert.equal(findSessionJsonlPath(SESSION_ID, cwd), expected);
+  it("finds archived rollouts", () => {
+    const archived = join(fakeHome, "archived_sessions");
+    mkdirSync(archived, { recursive: true });
+    const expected = join(archived, `rollout-${SESSION_ID}.jsonl`);
+    writeFileSync(expected, '{"type":"session_meta"}\n', "utf8");
+    assert.equal(findSessionJsonlPath(SESSION_ID), expected);
   });
 
-  it("findSessionJsonlPath scans projects when cwd slug misses", () => {
-    const cwd = "/home/claw/wrong-launch-dir";
-    const actualDir = join(fakeHome, ".claude", "projects", "-home-claw-real-project");
-    mkdirSync(actualDir, { recursive: true });
-    const expected = join(actualDir, `${SESSION_ID}.jsonl`);
-    writeFileSync(expected, '{"type":"user"}\n', "utf8");
-
-    assert.equal(findSessionJsonlPath(SESSION_ID, cwd), expected);
-  });
-
-  it("findSessionJsonlPath rejects non-uuid session ids", () => {
+  it("rejects non-uuid session ids", () => {
     assert.equal(findSessionJsonlPath("../escape"), null);
   });
 });

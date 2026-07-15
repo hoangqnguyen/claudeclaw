@@ -1,8 +1,7 @@
 import { writeFile, unlink, mkdir } from "fs/promises";
 import { extractErrorDetail } from "../messaging";
 import { join } from "path";
-import { fileURLToPath } from "url";
-import { run, runUserMessage, streamUserMessage, bootstrap, ensureProjectClaudeMd, loadHeartbeatPromptTemplate, isRateLimited, getRateLimitResetAt, wasRateLimitNotified, markRateLimitNotified } from "../runner";
+import { run, runUserMessage, streamUserMessage, bootstrap, ensureProjectAgentsMd, loadHeartbeatPromptTemplate, isRateLimited, getRateLimitResetAt, wasRateLimitNotified, markRateLimitNotified } from "../runner";
 import { writeState, type StateData } from "../statusline";
 import { cronMatches, nextCronMatch } from "../cron";
 import { clearJobSchedule, loadJobs, snapshotJobFrontmatter } from "../jobs";
@@ -19,7 +18,6 @@ const CLAUDE_DIR = join(process.cwd(), ".claude");
 const HEARTBEAT_DIR = join(CLAUDE_DIR, "claudeclaw");
 const STATUSLINE_FILE = join(CLAUDE_DIR, "statusline.cjs");
 const CLAUDE_SETTINGS_FILE = join(CLAUDE_DIR, "settings.json");
-const PREFLIGHT_SCRIPT = fileURLToPath(new URL("../preflight.ts", import.meta.url));
 
 // --- Statusline setup/teardown ---
 
@@ -299,7 +297,7 @@ export async function start(args: string[] = []) {
 
     await initConfig();
     await loadSettings();
-    await ensureProjectClaudeMd();
+    await ensureProjectAgentsMd();
     const result = await runUserMessage("prompt", payload);
     console.log(result.stdout);
     if (result.exitCode !== 0) process.exit(result.exitCode);
@@ -336,12 +334,11 @@ export async function start(args: string[] = []) {
 
   await initConfig();
   const settings = await loadSettings();
-  await ensureProjectClaudeMd();
+  await ensureProjectAgentsMd();
   const jobs = await loadJobs();
   const webEnabled = webFlag || webPortFlag !== null || settings.web.enabled;
   const webPort = webPortFlag ?? settings.web.port;
 
-  await setupStatusline();
   await writePidFile();
   let web: WebServerHandle | null = null;
   let discordStopGateway: (() => void) | null = null;
@@ -357,10 +354,13 @@ export async function start(args: string[] = []) {
   async function shutdown() {
     await pluginManager.stopServices();
     setPluginManager(null);
+    if (telegramToken) {
+      const { stopPolling } = await import("./telegram");
+      await stopPolling();
+    }
     if (discordStopGateway) discordStopGateway();
     if (slackStopFn) slackStopFn();
     if (web) web.stop();
-    await teardownStatusline();
     await cleanupPidFile();
     process.exit(0);
   }
@@ -394,23 +394,26 @@ export async function start(args: string[] = []) {
 
   async function initTelegram(token: string, receiveEnabled = true) {
     if (token && token !== telegramToken) {
-      const { startPolling, sendMessage } = await import("./telegram");
-      if (receiveEnabled) startPolling(debugFlag);
+      const { startPolling, stopPolling, sendMessage } = await import("./telegram");
+      if (telegramToken) await stopPolling();
+      const receiving = receiveEnabled ? await startPolling(debugFlag) : false;
       telegramSend = (chatId, text) => sendMessage(token, chatId, text);
       telegramToken = token;
       telegramReceiveEnabled = receiveEnabled;
-      console.log(`[${ts()}] Telegram: enabled${receiveEnabled ? "" : " (send-only)"}`);
+      console.log(`[${ts()}] Telegram: enabled${receiving ? "" : " (send-only)"}`);
     } else if (token && token === telegramToken && receiveEnabled !== telegramReceiveEnabled) {
       const { startPolling, stopPolling } = await import("./telegram");
       if (receiveEnabled) {
-        startPolling(debugFlag);
-        console.log(`[${ts()}] Telegram: receive enabled`);
+        const receiving = await startPolling(debugFlag);
+        console.log(`[${ts()}] Telegram: ${receiving ? "receive enabled" : "send-only (polling lease unavailable)"}`);
       } else {
-        stopPolling();
+        await stopPolling();
         console.log(`[${ts()}] Telegram: receive disabled (send-only)`);
       }
       telegramReceiveEnabled = receiveEnabled;
     } else if (!token && telegramToken) {
+      const { stopPolling } = await import("./telegram");
+      await stopPolling();
       telegramSend = null;
       telegramToken = "";
       console.log(`[${ts()}] Telegram: disabled`);
@@ -610,20 +613,6 @@ export async function start(args: string[] = []) {
   // --- Helpers ---
   function ts() { return new Date().toLocaleTimeString(); }
 
-  function startPreflightInBackground(projectPath: string): void {
-    try {
-      const proc = Bun.spawn([process.execPath, "run", PREFLIGHT_SCRIPT, projectPath], {
-        stdin: "ignore",
-        stdout: "inherit",
-        stderr: "inherit",
-      });
-      proc.unref();
-      console.log(`[${ts()}] Plugin preflight started in background`);
-    } catch (err) {
-      console.error(`[${ts()}] Failed to start plugin preflight:`, err);
-    }
-  }
-
   function forwardToTelegram(label: string, result: { exitCode: number; stdout: string; stderr: string }) {
     if (!telegramSend || currentSettings.telegram.allowedUserIds.length === 0) return;
     const text = result.exitCode === 0
@@ -757,9 +746,6 @@ export async function start(args: string[] = []) {
     // and session.json is created immediately.
     await bootstrap();
   }
-
-  // Install plugins without blocking daemon startup.
-  startPreflightInBackground(process.cwd());
 
   if (currentSettings.heartbeat.enabled) scheduleHeartbeat();
 

@@ -1,8 +1,8 @@
-import { readdir, readFile, stat } from "node:fs/promises";
-import { join, basename } from "node:path";
+import { readdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { existsSync } from "node:fs";
 import { getAgentsDir } from "../../config";
-import { findSessionJsonlPath, getClaudeProjectDir } from "../../sessionFiles";
+import { findSessionJsonlPath, listCodexSessionFiles } from "../../sessionFiles";
 
 export interface SessionInfo {
   id: string;
@@ -29,16 +29,21 @@ function extractUserText(line: string): string {
   if (!line.trim()) return "";
   try {
     const entry = JSON.parse(line);
-    if (entry.type !== "user") return "";
-    const msg = entry.message;
     let raw = "";
-    if (typeof msg?.content === "string") {
-      raw = msg.content;
-    } else if (Array.isArray(msg?.content)) {
-      raw = msg.content
-        .filter((c: any) => c.type === "text")
-        .map((c: any) => c.text as string)
-        .join("\n");
+    if (entry.type === "event_msg" && entry.payload?.type === "user_message") {
+      raw = typeof entry.payload.message === "string" ? entry.payload.message : "";
+    } else if (entry.type === "user") {
+      const msg = entry.message;
+      if (typeof msg?.content === "string") {
+        raw = msg.content;
+      } else if (Array.isArray(msg?.content)) {
+        raw = msg.content
+          .filter((c: any) => c.type === "text")
+          .map((c: any) => c.text as string)
+          .join("\n");
+      }
+    } else {
+      return "";
     }
     // Strip ClaudeClaw-injected prefix blocks, keep the user's actual text in full.
     raw = raw
@@ -152,29 +157,21 @@ export async function listSessions(): Promise<SessionInfo[]> {
     }
   } catch {}
 
-  // Orphan JSONL sessions not tracked by any session file (up to 20 most recent)
+  // Orphan Codex rollouts not tracked by any daemon session file.
   try {
-    const projectDir = getClaudeProjectDir();
-    const files = (await readdir(projectDir)).filter(f => f.endsWith(".jsonl"));
-    const candidates = files
-      .map(f => basename(f, ".jsonl"))
-      .filter(id => UUID_RE.test(id) && !knownIds.has(id))
-      .slice(-20);
-    for (const id of candidates) {
-      try {
-        const fileStat = await stat(join(projectDir, `${id}.jsonl`));
-        const { first, last } = await peekMessages(id);
-        sessions.push({
-          id,
-          agent: "unknown",
-          channel: "unknown",
-          lastUsedAt: fileStat.mtime.toISOString(),
-          createdAt: fileStat.birthtime.toISOString(),
-          turnCount: 0,
-          firstMessage: first,
-          lastMessage: last,
-        });
-      } catch {}
+    for (const file of listCodexSessionFiles().filter((entry) => !knownIds.has(entry.id)).slice(0, 20)) {
+      const { first, last } = await peekMessages(file.id);
+      const timestamp = new Date(file.mtimeMs).toISOString();
+      sessions.push({
+        id: file.id,
+        agent: "unknown",
+        channel: "unknown",
+        lastUsedAt: timestamp,
+        createdAt: timestamp,
+        turnCount: 0,
+        firstMessage: first,
+        lastMessage: last,
+      });
     }
   } catch {}
 
@@ -205,7 +202,14 @@ export async function readSessionMessages(
     if (!line.trim()) continue;
     try {
       const entry = JSON.parse(line);
-      if (entry.type === "user") {
+      if (entry.type === "event_msg" && entry.payload?.type === "user_message") {
+        const text = extractUserText(line);
+        if (text) all.push({ role: "user", text, timestamp: entry.timestamp ?? "" });
+      } else if (entry.type === "event_msg" && entry.payload?.type === "agent_message") {
+        if (typeof entry.payload.message === "string" && entry.payload.message.trim()) {
+          all.push({ role: "assistant", text: entry.payload.message, timestamp: entry.timestamp ?? "" });
+        }
+      } else if (entry.type === "user") {
         const text = extractUserText(line);
         if (text) {
           all.push({ role: "user", text, timestamp: entry.timestamp ?? "", uuid: entry.uuid });

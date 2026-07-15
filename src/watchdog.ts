@@ -3,7 +3,7 @@
  *
  * Tracks consecutive timeouts per session and aborts when a configurable
  * threshold is exceeded.  This prevents a session stuck in a timeout loop from
- * continuously draining the user's Claude Code allowance.
+ * continuously draining the user's Codex allowance.
  *
  * Abort is a single-cycle circuit-breaker: the session state is cleared after
  * an abort so the next invocation starts fresh.
@@ -16,7 +16,7 @@
  *   }
  */
 
-/** Exit code produced by runClaudeOnce when the per-invocation wall-clock expires. */
+/** Exit code produced by runCodexOnce when the per-invocation wall-clock expires. */
 export const TIMEOUT_EXIT_CODE = 124;
 
 export interface WatchdogConfig {
@@ -27,7 +27,7 @@ export interface WatchdogConfig {
    * registered via startSession(). null = disabled.
    *
    * Tip: the existing per-invocation timeout (settings.sessionTimeoutMs) already
-   * caps each individual Claude call.  maxRuntimeSeconds adds a session-level
+   * caps each individual Codex call.  maxRuntimeSeconds adds a session-level
    * guard for cases where many sequential invocations keep timing out.
    */
   maxRuntimeSeconds: number | null;
@@ -73,7 +73,7 @@ export function startSession(sessionId: string): void {
 }
 
 /**
- * Record the outcome of a single Claude invocation.
+ * Record the outcome of a single Codex invocation.
  * Only call this with a real session ID (not "unknown").
  */
 export function recordResult(sessionId: string, exitCode: number): void {

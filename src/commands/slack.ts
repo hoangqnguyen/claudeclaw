@@ -1,4 +1,4 @@
-import { ensureProjectClaudeMd, runUserMessage, compactCurrentSession, agentDirKey } from "../runner";
+import { ensureProjectAgentsMd, runUserMessage, compactCurrentSession, agentDirKey } from "../runner";
 import { getSettings, loadSettings } from "../config";
 import { resetSession, resetFallbackSession, peekSession } from "../sessions";
 import { extractErrorDetail } from "../messaging";
@@ -1027,7 +1027,7 @@ async function handleMessage(event: SlackMessage): Promise<void> {
       }
     }
 
-    // Plugin wizard intercept — /plugin and /claudeclaw:plugin are handled here, not by Claude
+    // Plugin wizard intercept — /plugin and /claudeclaw:plugin are handled here, not by Codex
     const wizardCtx = { iface: "slack" as const, scopeId: channelId };
     const firstWord = cleanText.trim().split(/\s+/, 1)[0].toLowerCase();
     if ((cleanText.trim().startsWith("/") && isWizardTrigger(firstWord)) || hasActiveWizard(wizardCtx)) {
@@ -1694,7 +1694,7 @@ export function startSlack(debug = false): void {
   if (slackDebug) console.log("  Debug: enabled");
 
   (async () => {
-    await ensureProjectClaudeMd();
+    await ensureProjectAgentsMd();
     await mkdir(SLACK_OUTBOX_DIR, { recursive: true });
 
     // Resolve bot identity
@@ -1724,7 +1724,7 @@ process.on("SIGINT", () => stopSlack());
 export async function slack(): Promise<void> {
   slackDebug = true; // Enable debug for standalone mode
   await loadSettings();
-  await ensureProjectClaudeMd();
+  await ensureProjectAgentsMd();
   const config = getSettings().slack;
 
   if (!config.botToken) {

@@ -1,4 +1,4 @@
-import { ensureProjectClaudeMd, run, runUserMessage, compactCurrentSession, compactCurrentThreadSession, agentDirKey } from "../runner";
+import { ensureProjectAgentsMd, run, runUserMessage, compactCurrentSession, compactCurrentThreadSession, agentDirKey } from "../runner";
 import { wrapUntrusted } from "../prompt-safety";
 import { isAllowed } from "../allowlist";
 import { extractErrorDetail } from "../messaging";
@@ -9,7 +9,6 @@ import { listThreadSessions, removeThreadSession, peekThreadSession } from "../s
 import { readFile } from "node:fs/promises";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { findSessionJsonlPath } from "../sessionFiles";
-import { homedir } from "node:os";
 import { transcribeAudioToText } from "../whisper";
 import { resolveSkillPrompt } from "../skills";
 import { mkdir } from "node:fs/promises";
@@ -472,7 +471,7 @@ function guildTriggerReason(message: DiscordMessage): string | null {
 
 // --- Attachment handling ---
 
-// --- AI-powered thread intent classifier (uses Sonnet via Claude OAuth) ---
+// --- AI-powered thread intent classifier (isolated, read-only Codex run) ---
 interface ThreadIntent {
   action: "hire" | "fire";
   names: string[];
@@ -495,17 +494,20 @@ Rules:
 - Return ONLY valid JSON or the word null. No explanation.`;
 
   try {
-    const { execSync } = await import("node:child_process");
+    const { execFileSync } = await import("node:child_process");
     const input = `${systemPrompt}\n\n---\nUser message: ${text}`;
-    const result = execSync(
-      `claude --model claude-sonnet-4-20250514 --print --output-format text`,
-      {
-        input,
-        encoding: "utf-8",
-        timeout: 15000,
-        env: { ...process.env, HOME: homedir() },
-      },
-    ).trim();
+    const env = { ...process.env };
+    delete env.CODEX_THREAD_ID;
+    delete env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE;
+    const result = execFileSync("codex", [
+      "exec",
+      "--ephemeral",
+      "--sandbox", "read-only",
+      "--color", "never",
+      "--skip-git-repo-check",
+      "--model", "gpt-5.4-mini",
+      "-",
+    ], { input, encoding: "utf-8", timeout: 15000, env }).trim();
 
     if (!result || result === "null") return null;
     // Extract JSON from response (in case there's extra text)
@@ -845,7 +847,7 @@ async function handleMessageCreate(token: string, message: DiscordMessage, skipC
     `[${new Date().toLocaleTimeString()}] Discord ${label}${mediaSuffix}: "${cleanContent.slice(0, 60)}${cleanContent.length > 60 ? "..." : ""}"`,
   );
 
-  // Plugin wizard: intercept /plugin and /claudeclaw:plugin before thread management and Claude routing.
+  // Plugin wizard: intercept /plugin and /claudeclaw:plugin before thread management and Codex routing.
   // Must run here — after auth + non-empty checks but before AI thread intent classification,
   // so an active wizard cannot be bypassed by messages that classify as "hire" / "fire".
   const threadInfo = knownThreads.get(channelId);
@@ -926,7 +928,7 @@ async function handleMessageCreate(token: string, message: DiscordMessage, skipC
               },
             );
             upsertThread(thread.id, channelId, threadName);
-            // Don't pre-create session — let Claude CLI create it on first message
+            // Don't pre-create session — let Codex CLI create it on first message
             // The real UUID will be captured and saved by runner.ts
             await sendMessage(config.token, thread.id, `🧵 Thread **${threadName}** created with independent session. Start chatting!`);
             results.push(`✅ **${threadName}** → <#${thread.id}>`);
@@ -1117,7 +1119,7 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
   if (interaction.type === 2 && interaction.data?.name) {
     if (interaction.data.name === "start") {
       await respondToInteraction(interaction, {
-        content: "Hello! Send me a message and I'll respond using Claude.\nUse `/reset` to start a fresh session.",
+        content: "Hello! Send me a message and I'll respond using Codex.\nUse `/reset` to start a fresh session.",
       });
       return;
     }
@@ -1683,7 +1685,7 @@ export function startGateway(debug = false): void {
   if (discordDebug) console.log("  Debug: enabled");
 
   (async () => {
-    await ensureProjectClaudeMd();
+    await ensureProjectAgentsMd();
     connectGateway(config.token);
   })().catch((err) => {
     console.error(`[Discord] Fatal: ${err}`);
@@ -1693,7 +1695,7 @@ export function startGateway(debug = false): void {
 /** Standalone entry point (bun run src/index.ts discord) */
 export async function discord() {
   await loadSettings();
-  await ensureProjectClaudeMd();
+  await ensureProjectAgentsMd();
   const config = getSettings().discord;
 
   if (!config.token) {

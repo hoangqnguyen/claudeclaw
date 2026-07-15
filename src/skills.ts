@@ -12,9 +12,9 @@ export interface SkillInfo {
 // Scans project, global, and plugin skill directories.
 export async function listSkills(): Promise<SkillInfo[]> {
   const home = homedir();
-  const projectSkillsDir = join(process.cwd(), ".claude", "skills");
-  const globalSkillsDir = join(home, ".claude", "skills");
-  const pluginsDir = join(home, ".claude", "plugins");
+  const projectSkillsDir = join(process.cwd(), ".agents", "skills");
+  const globalSkillsDir = join(home, ".agents", "skills");
+  const pluginsDir = join(home, ".codex", "plugins");
   const seen = new Set<string>();
   const skills: SkillInfo[] = [];
 
@@ -99,14 +99,14 @@ function extractDescription(content: string): string {
     if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("---")) continue;
     return trimmed.slice(0, 256);
   }
-  return "Claude Code skill";
+  return "Codex skill";
 }
 
-// Resolve a slash command name to a Claude Code skill prompt.
+// Resolve a slash command name to a Codex skill prompt.
 // Search order:
-// 1. Project skills: {cwd}/.claude/skills/{name}/SKILL.md
-// 2. Global skills: ~/.claude/skills/{name}/SKILL.md
-// 3. Plugin skills: ~/.claude/plugins/*/skills/{name}/SKILL.md
+// 1. Project skills: {cwd}/.agents/skills/{name}/SKILL.md
+// 2. Global skills: ~/.agents/skills/{name}/SKILL.md
+// 3. Plugin skills: ~/.codex/plugins/*/skills/{name}/SKILL.md
 // Returns the SKILL.md content if found, or null.
 export async function resolveSkillPrompt(command: string): Promise<string | null> {
   // Strip leading "/" if present
@@ -119,9 +119,9 @@ export async function resolveSkillPrompt(command: string): Promise<string | null
   const skillName = colonIdx > 0 ? name.slice(colonIdx + 1) : name;
 
   const home = homedir();
-  const projectSkillsDir = join(process.cwd(), ".claude", "skills");
-  const globalSkillsDir = join(home, ".claude", "skills");
-  const pluginsDir = join(home, ".claude", "plugins");
+  const projectSkillsDir = join(process.cwd(), ".agents", "skills");
+  const globalSkillsDir = join(home, ".agents", "skills");
+  const pluginsDir = join(home, ".codex", "plugins");
 
   // 1. Project-level skills (exact name match)
   if (!pluginHint) {

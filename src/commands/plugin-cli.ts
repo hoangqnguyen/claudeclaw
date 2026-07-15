@@ -9,11 +9,9 @@ export type PluginAction =
   | { kind: "marketplace-list" }
   | { kind: "marketplace-update"; name?: string }
   | { kind: "marketplace-remove"; name: string }
-  | { kind: "install"; plugin: string; scope: "user" | "project" }
+  | { kind: "install"; plugin: string }
   | { kind: "list" }
-  | { kind: "uninstall"; plugin: string }
-  | { kind: "enable"; plugin: string }
-  | { kind: "disable"; plugin: string };
+  | { kind: "uninstall"; plugin: string };
 
 export interface CliResult {
   ok: boolean;
@@ -32,25 +30,21 @@ export interface PluginManifest {
 function buildArgs(action: PluginAction): string[] {
   switch (action.kind) {
     case "marketplace-add":
-      return ["claude", "plugin", "marketplace", "add", action.source];
+      return ["codex", "plugin", "marketplace", "add", action.source];
     case "marketplace-list":
-      return ["claude", "plugin", "marketplace", "list"];
+      return ["codex", "plugin", "marketplace", "list"];
     case "marketplace-update":
       return action.name
-        ? ["claude", "plugin", "marketplace", "update", action.name]
-        : ["claude", "plugin", "marketplace", "update"];
+        ? ["codex", "plugin", "marketplace", "upgrade", action.name]
+        : ["codex", "plugin", "marketplace", "upgrade"];
     case "marketplace-remove":
-      return ["claude", "plugin", "marketplace", "remove", action.name];
+      return ["codex", "plugin", "marketplace", "remove", action.name];
     case "install":
-      return ["claude", "plugin", "install", action.plugin, "-s", action.scope];
+      return ["codex", "plugin", "add", action.plugin];
     case "list":
-      return ["claude", "plugin", "list"];
+      return ["codex", "plugin", "list"];
     case "uninstall":
-      return ["claude", "plugin", "uninstall", action.plugin];
-    case "enable":
-      return ["claude", "plugin", "enable", action.plugin];
-    case "disable":
-      return ["claude", "plugin", "disable", action.plugin];
+      return ["codex", "plugin", "remove", action.plugin];
   }
 }
 
@@ -87,7 +81,7 @@ export async function readPluginManifest(pluginRef: string): Promise<PluginManif
     ? (pluginRef.split("@", 2) as [string, string])
     : [pluginRef, undefined];
 
-  const pluginsRoot = join(homedir(), ".claude", "plugins");
+  const pluginsRoot = join(homedir(), ".codex", "plugins", "cache");
   let marketplaces: string[];
   try {
     marketplaces = marketplace ? [marketplace] : await readdir(pluginsRoot);
@@ -96,9 +90,12 @@ export async function readPluginManifest(pluginRef: string): Promise<PluginManif
   }
 
   for (const mp of marketplaces) {
-    const manifestPath = join(pluginsRoot, mp, "plugins", pluginName, "plugin.json");
+    const pluginRoot = join(pluginsRoot, mp, pluginName);
     try {
-      const raw = await readFile(manifestPath, "utf8");
+      const versions = await readdir(pluginRoot);
+      const latest = versions.sort().at(-1);
+      if (!latest) continue;
+      const raw = await readFile(join(pluginRoot, latest, ".codex-plugin", "plugin.json"), "utf8");
       const json = JSON.parse(raw) as Partial<PluginManifest>;
       return {
         name: json.name ?? pluginName,

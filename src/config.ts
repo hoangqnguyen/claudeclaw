@@ -13,7 +13,7 @@ const SETTINGS_FILE = join(HEARTBEAT_DIR, "settings.json");
 const DEFAULT_JOBS_DIR = join(HEARTBEAT_DIR, "jobs");
 const LOGS_DIR = join(HEARTBEAT_DIR, "logs");
 
-/** Default Claude session timeout (30 minutes). Exported so runner.ts can reference the same value. */
+/** Default Codex session timeout (30 minutes). Exported so runner.ts can reference the same value. */
 export const DEFAULT_SESSION_TIMEOUT_MS = 30 * 60 * 1000;
 
 export const DEFAULT_IMAGE_OUTPUT_ROOT = join(HEARTBEAT_DIR, "outbox", "discord");
@@ -43,7 +43,7 @@ const DEFAULT_SETTINGS: Settings = {
     modes: [
       {
         name: "planning",
-        model: "opus",
+        model: "gpt-5.5",
         keywords: [
           "plan", "design", "architect", "strategy", "approach",
           "research", "investigate", "analyze", "explore", "understand",
@@ -58,7 +58,7 @@ const DEFAULT_SETTINGS: Settings = {
       },
       {
         name: "implementation",
-        model: "sonnet",
+        model: "gpt-5.4",
         keywords: [
           "implement", "code", "write", "create", "build", "add",
           "fix", "debug", "refactor", "update", "modify", "change",
@@ -131,7 +131,7 @@ export interface DiscordConfig {
   allowedGuilds: string[]; // Guild IDs where the bot will post a welcome message on join (empty = silent)
   channelNames?: Record<string, string>; // channelId -> friendly name for system prompt context
   imageOutputRoots: string[]; // Absolute path prefixes from which image uploads are permitted
-  streaming?: boolean; // When true, POST a live preview while Claude is working. Default: false.
+  streaming?: boolean; // When true, POST a live preview while Codex is working. Default: false.
 }
 
 export interface SlackConfig {
@@ -222,7 +222,7 @@ export interface SttConfig {
   /** Model name passed to the API (default: "Systran/faster-whisper-large-v3") */
   model: string;
   /** MCP tool name or CLI command to delegate transcription to (e.g. "mcp__whisper__transcribe"
-   *  or "whisper"). When set, whisper is skipped and Claude is asked to call this tool directly
+   *  or "whisper"). When set, whisper is skipped and Codex is asked to call this tool directly
    *  with the audio file path. When unset (default), whisper handles transcription. */
   delegateTool?: string;
 }
@@ -279,8 +279,8 @@ function parseAgenticConfig(raw: any): AgenticConfig {
 
   // Backward compat: old planningModel/implementationModel format
   if (!Array.isArray(raw.modes) && ("planningModel" in raw || "implementationModel" in raw)) {
-    const planningModel = typeof raw.planningModel === "string" ? raw.planningModel.trim() : "opus";
-    const implModel = typeof raw.implementationModel === "string" ? raw.implementationModel.trim() : "sonnet";
+    const planningModel = typeof raw.planningModel === "string" ? raw.planningModel.trim() : "gpt-5.5";
+    const implModel = typeof raw.implementationModel === "string" ? raw.implementationModel.trim() : "gpt-5.4";
     return {
       enabled,
       defaultMode: "implementation",

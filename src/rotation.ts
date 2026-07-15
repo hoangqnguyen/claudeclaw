@@ -10,12 +10,11 @@ import type { SessionConfig } from "./config";
 const PROMPTS_DIR = join(import.meta.dir, "..", "prompts");
 const SUMMARY_PROMPT_FILE = join(PROMPTS_DIR, "SUMMARY.md");
 
-// Env vars injected by a parent Claude Code session that break detached child auth.
+// Parent-task identity must not leak into detached Codex CLI runs.
 // Mirror of the stripping done in runner.ts cleanSpawnEnv().
 const STRIPPED_ENV_KEYS = new Set([
-  "CLAUDECODE",
-  "CLAUDE_CODE_OAUTH_TOKEN",
-  "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+  "CODEX_THREAD_ID",
+  "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
 ]);
 
 function cleanEnv(): Record<string, string> {
@@ -76,9 +75,18 @@ async function generateSummary(sessionId: string, summaryPath: string): Promise<
   }
 
   const proc = Bun.spawn(
-    ["claude", "-p", summaryPrompt, "--resume", sessionId, "--output-format", "text"],
-    { stdout: "pipe", stderr: "pipe", env: cleanEnv() }
+    [
+      "codex", "exec", "resume",
+      "--sandbox", "read-only",
+      "--color", "never",
+      "--skip-git-repo-check",
+      sessionId,
+      "-",
+    ],
+    { stdin: "pipe", stdout: "pipe", stderr: "pipe", env: cleanEnv() }
   );
+  proc.stdin.write(summaryPrompt);
+  proc.stdin.end();
 
   // Kill the subprocess and skip summary if it takes too long.
   let killed = false;

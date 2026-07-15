@@ -155,7 +155,7 @@ describe("sessions — agent-scoped paths", () => {
   test("getSession/createSession/incrementTurn accept optional agentName", async () => {
     const src = await Bun.file(join(import.meta.dir, "../sessions.ts")).text();
     // All public functions should have agentName? param
-    expect(src).toContain("getSession(\n  agentName?: string");
+    expect(src).toMatch(/getSession\(\r?\n\s+agentName\?: string/);
     expect(src).toContain("createSession(sessionId: string, agentName?: string)");
     expect(src).toContain("incrementTurn(agentName?: string)");
     expect(src).toContain("markCompactWarned(agentName?: string)");
@@ -173,7 +173,7 @@ describe("sessions — agent-scoped paths", () => {
     const discordSrc = await Bun.file(join(import.meta.dir, "../commands/discord.ts")).text();
 
     expect(sessionsSrc).toContain('join(HEARTBEAT_DIR, "fallback-sessions", `${encodeURIComponent(threadId)}.json`)');
-    expect(sessionsSrc).toContain("getFallbackSession(\n  agentName?: string,\n  threadId?: string");
+    expect(sessionsSrc).toMatch(/getFallbackSession\(\r?\n\s+agentName\?: string,\r?\n\s+threadId\?: string/);
     expect(runnerSrc).toContain("getFallbackSession(agentName, threadId)");
     expect(runnerSrc).toContain("createFallbackSession(exec.sessionId, agentName, threadId)");
     expect(discordSrc).toContain("resetFallbackSession(undefined, interaction.channel_id!)");
@@ -189,7 +189,7 @@ describe("write-protection bug validation", () => {
     // This test documents the requirement explicitly.
     const legacyPath = join(process.cwd(), ".claude", "claudeclaw", "jobs", "job.md");
     const agentPath = join(process.cwd(), "agents", "suzy", "jobs", "daily.md");
-    expect(legacyPath).toContain("/.claude/");
-    expect(agentPath).not.toContain("/.claude/");
+    expect(legacyPath.replaceAll("\\", "/")).toContain("/.claude/");
+    expect(agentPath.replaceAll("\\", "/")).not.toContain("/.claude/");
   });
 });

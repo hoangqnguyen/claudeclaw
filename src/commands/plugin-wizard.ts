@@ -1,5 +1,4 @@
 import { runPluginCli, readPluginManifest, type PluginManifest } from "./plugin-cli";
-import { ensureAgentDir } from "../runner";
 
 const WIZARD_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
@@ -18,11 +17,8 @@ type WizardStep =
   | { step: "marketplace-name-to-update" }
   | { step: "marketplace-name-to-remove" }
   | { step: "install-plugin-ref" }
-  | { step: "install-scope"; plugin: string }
-  | { step: "install-confirm"; plugin: string; scope: "user" | "project"; manifest: PluginManifest | null }
-  | { step: "uninstall-plugin" }
-  | { step: "enable-plugin" }
-  | { step: "disable-plugin" };
+  | { step: "install-confirm"; plugin: string; manifest: PluginManifest | null }
+  | { step: "uninstall-plugin" };
 
 interface WizardEntry {
   state: WizardStep;
@@ -81,29 +77,18 @@ const MENU = `Plugin marketplace — what would you like to do?
 3) Remove marketplace
 4) Install plugin
 5) Uninstall plugin
-6) Enable plugin
-7) Disable plugin
-8) List installed plugins
-9) List marketplaces
+6) List installed plugins
+7) List marketplaces
 
 Reply with a number. Send 'cancel' at any time to exit and return to normal chat.
-(While this wizard is open all messages are routed here, not to Claude.)`;
+(While this wizard is open all messages are routed here, not to Codex.)`;
 
-function buildScopePrompt(agentName?: string): string {
-  // agentName is already a normalised key (from agentDirKey) — display it directly.
-  const projectNote = agentName
-    ? `2) project — agents/${agentName}/.claude/plugins/ (this agent only)`
-    : "2) project — .claude/plugins/ (this deployment only)";
-  return `Install scope (reply 'cancel' to exit):\n\n1) user — ~/.claude/plugins/ (available to all agents)\n${projectNote}\n`;
-}
-
-function formatManifest(plugin: string, manifest: PluginManifest | null, scope: "user" | "project"): string {
-  const scopeLabel = scope === "user" ? "user (~/.claude/plugins/)" : "project (.claude/plugins/)";
+function formatManifest(plugin: string, manifest: PluginManifest | null): string {
   if (!manifest) {
-    return `Install plugin \`${plugin}\` into scope: ${scopeLabel}?\n\nReply 'yes' to confirm or 'cancel' to exit.`;
+    return `Install plugin \`${plugin}\`?\n\nReply 'yes' to confirm or 'cancel' to exit.`;
   }
   const lines = [
-    `Install \`${manifest.name}\` v${manifest.version} into scope: ${scopeLabel}?`,
+    `Install \`${manifest.name}\` v${manifest.version}?`,
     "",
     manifest.description ?? "",
   ];
@@ -153,14 +138,12 @@ export async function handleWizardInput(ctx: WizardContext, rawText: string): Pr
         case "3": entry.state = { step: "marketplace-name-to-remove" }; return "Send the marketplace name to remove:";
         case "4": entry.state = { step: "install-plugin-ref" }; return "Send plugin name (e.g. `my-plugin` or `my-plugin@marketplace-name`):";
         case "5": entry.state = { step: "uninstall-plugin" }; return "Send the plugin name to uninstall:";
-        case "6": entry.state = { step: "enable-plugin" }; return "Send the plugin name to enable:";
-        case "7": entry.state = { step: "disable-plugin" }; return "Send the plugin name to disable:";
-        case "8": {
+        case "6": {
           sessions.delete(k);
           const r = await runPluginCli({ kind: "list" });
           return formatResult(r.ok, r.stdout, r.stderr);
         }
-        case "9": {
+        case "7": {
           sessions.delete(k);
           const r = await runPluginCli({ kind: "marketplace-list" });
           return formatResult(r.ok, r.stdout, r.stderr);
@@ -190,31 +173,18 @@ export async function handleWizardInput(ctx: WizardContext, rawText: string): Pr
     }
 
     case "install-plugin-ref": {
-      entry.state = { step: "install-scope", plugin: text };
-      return buildScopePrompt(ctx.agentName);
-    }
-
-    case "install-scope": {
-      const scope = text === "1" ? "user" : text === "2" ? "project" : null;
-      if (!scope) return `Reply '1' for user or '2' for project scope:\n\n${buildScopePrompt(ctx.agentName)}`;
-      const manifest = await readPluginManifest(state.plugin);
-      entry.state = { step: "install-confirm", plugin: state.plugin, scope, manifest };
-      return formatManifest(state.plugin, manifest, scope);
+      const manifest = await readPluginManifest(text);
+      entry.state = { step: "install-confirm", plugin: text, manifest };
+      return formatManifest(text, manifest);
     }
 
     case "install-confirm": {
       if (lower !== "yes") return `Reply 'yes' to install or 'cancel' to exit.`;
       sessions.delete(k);
-      const cwd = state.scope === "project" && ctx.agentName
-        ? await ensureAgentDir(ctx.agentName)
-        : undefined;
-      const r = await runPluginCli({ kind: "install", plugin: state.plugin, scope: state.scope }, cwd);
+      const r = await runPluginCli({ kind: "install", plugin: state.plugin });
       const msg = formatResult(r.ok, r.stdout, r.stderr);
       if (r.ok) {
-        const location = state.scope === "project" && ctx.agentName
-          ? `agents/${ctx.agentName}/.claude/plugins/`
-          : "~/.claude/plugins/";
-        return `${msg}\n\nInstalled to ${location}. Skills it provides will be available as /<plugin>:<skill-name> commands.`;
+        return `${msg}\n\nInstalled for Codex. Start a new task to pick up its skills.`;
       }
       return msg;
     }
@@ -225,16 +195,5 @@ export async function handleWizardInput(ctx: WizardContext, rawText: string): Pr
       return formatResult(r.ok, r.stdout, r.stderr);
     }
 
-    case "enable-plugin": {
-      sessions.delete(k);
-      const r = await runPluginCli({ kind: "enable", plugin: text });
-      return formatResult(r.ok, r.stdout, r.stderr);
-    }
-
-    case "disable-plugin": {
-      sessions.delete(k);
-      const r = await runPluginCli({ kind: "disable", plugin: text });
-      return formatResult(r.ok, r.stdout, r.stderr);
-    }
   }
 }

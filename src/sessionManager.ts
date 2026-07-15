@@ -55,7 +55,7 @@ export async function getThreadSession(
   };
 }
 
-/** Create a new thread session after Claude outputs a session_id. */
+/** Create a new thread session after Codex outputs a thread id. */
 export async function createThreadSession(threadId: string, sessionId: string): Promise<void> {
   const data = await loadSessions();
   data.threads[threadId] = {

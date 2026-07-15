@@ -1,17 +1,18 @@
 {
-  "name": "claudeclaw",
+  "name": "claudeclaw-codex",
   "owner": {
     "name": "moazbuilds"
   },
   "plugins": [
     {
-      "name": "claudeclaw",
+      "name": "claudeclaw-codex",
       "source": "./",
-      "description": "Cron-like daemon that runs Claude prompts on a schedule",
-      "version": "1.0.40",
+      "description": "Cron-like daemon that runs Codex tasks on schedules and messaging channels",
+      "version": "1.0.43",
       "keywords": [
         "cron",
         "heartbeat",
+        "codex",
         "scheduler",
         "daemon"
       ],

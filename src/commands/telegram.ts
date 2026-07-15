@@ -1,4 +1,4 @@
-import { ensureProjectClaudeMd, run, runUserMessage, runFork, killActive, isMainBusy, compactCurrentSession, compactCurrentThreadSession, isRateLimited, getRateLimitResetAt, getPermissionMode, setPermissionMode, type PermissionMode } from "../runner";
+import { ensureProjectAgentsMd, run, runUserMessage, runFork, killActive, isMainBusy, compactCurrentSession, compactCurrentThreadSession, isRateLimited, getRateLimitResetAt, getPermissionMode, setPermissionMode, type PermissionMode } from "../runner";
 import { wrapUntrusted } from "../prompt-safety";
 import { isAllowed } from "../allowlist";
 import { extractErrorDetail } from "../messaging";
@@ -14,6 +14,7 @@ import { resolveSkillPrompt, listSkills } from "../skills";
 import { mkdir } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { isWizardTrigger, hasActiveWizard, handleWizardInput } from "./plugin-wizard";
+import { acquireTelegramPollingLease } from "../telegram-lease";
 
 // --- Markdown → Telegram HTML conversion (ported from nanobot) ---
 
@@ -88,7 +89,8 @@ interface TelegramUser {
 interface TelegramMessage {
   message_id: number;
   from?: TelegramUser;
-  reply_to_message?: { message_id?: number; from?: TelegramUser };
+  reply_to_message?: { message_id?: number; from?: TelegramUser; text?: string; caption?: string };
+  quote?: { text?: string };
   chat: { id: number; type: string };
   message_thread_id?: number;
   text?: string;
@@ -261,7 +263,7 @@ export function isAudioDocument(document?: TelegramDocument): boolean {
 
 // Accept any file sent as a document. Images and audio are routed to their
 // dedicated paths (image inspection / voice transcription); everything else —
-// regardless of mime type, including a missing one — is handed to Claude as a
+// regardless of mime type, including a missing one — is handed to Codex as a
 // file on disk to read and process.
 export function isDocumentAttachment(document?: TelegramDocument): boolean {
   if (!document) return false;
@@ -380,7 +382,18 @@ function extractTelegramCommand(text: string): string | null {
   return firstToken.split("@", 1)[0].toLowerCase();
 }
 
-async function callApi<T>(token: string, method: string, body?: Record<string, unknown>): Promise<T> {
+class TelegramApiError extends Error {
+  constructor(method: string, readonly status: number, statusText: string) {
+    super(`Telegram API ${method}: ${status} ${statusText}`);
+  }
+}
+
+async function callApi<T>(
+  token: string,
+  method: string,
+  body?: Record<string, unknown>,
+  externalSignal?: AbortSignal,
+): Promise<T> {
   // Add 15s buffer on top of Telegram's own long-poll timeout (default 30s)
   const telegramTimeout = (body?.timeout as number | undefined) ?? 0;
   const httpTimeout = Math.max(30_000, (telegramTimeout + 15) * 1000);
@@ -388,10 +401,12 @@ async function callApi<T>(token: string, method: string, body?: Record<string, u
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(httpTimeout),
+    signal: externalSignal
+      ? AbortSignal.any([externalSignal, AbortSignal.timeout(httpTimeout)])
+      : AbortSignal.timeout(httpTimeout),
   });
   if (!res.ok) {
-    throw new Error(`Telegram API ${method}: ${res.status} ${res.statusText}`);
+    throw new TelegramApiError(method, res.status, res.statusText);
   }
   return (await res.json()) as T;
 }
@@ -460,9 +475,9 @@ const verboseChats = new Set<number>();
 
 // Model overrides per chat ID
 const chatModels = new Map<number, string>();
-const MODEL_HAIKU = "claude-haiku-4-5-20251001";
-const MODEL_SONNET = "claude-sonnet-4-6";
-const MODEL_OPUS = "claude-opus-4-7";
+const MODEL_FAST = "gpt-5.4-mini";
+const MODEL_BALANCED = "gpt-5.4";
+const MODEL_CAPABLE = "gpt-5.5";
 
 /**
  * Build a streaming callback using editMessageText.
@@ -659,7 +674,7 @@ async function sendReaction(token: string, chatId: number, messageId: number, em
 // --- Inline buttons support ---
 
 /**
- * Parse [buttons: Label A | Label B \n Label C | Label D] directives from Claude output.
+ * Parse [buttons: Label A | Label B \n Label C | Label D] directives from Codex output.
  * Each line of the directive becomes a row; pipes split buttons within a row.
  * Returns button rows and the cleaned text with the directive removed.
  */
@@ -1042,7 +1057,7 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     await sendMessage(
       config.token,
       chatId,
-      "Hello! Send me a message and I'll respond using Claude.\nUse /reset to start a fresh session.",
+      "Hello! Send me a message and I'll respond using Codex.\nUse /reset to start a fresh session.",
       threadId
     );
     return;
@@ -1166,29 +1181,28 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     const settings = getSettings();
     const defaultModel = settings.model || "default";
     if (!currentModel) {
-      await sendMessage(config.token, chatId, `📊 Current model: **${defaultModel}** (default)\n\nAvailable:\n• /modelhaiku - Fastest, least capable\n• /modelsonnet - Balanced (default)\n• /modelopus - Most capable, slower\n• /modeldefault - Use config default`, threadId);
+      await sendMessage(config.token, chatId, `📊 Current model: **${defaultModel}** (default)\n\nAvailable:\n• /modelhaiku - gpt-5.4-mini (fast)\n• /modelsonnet - gpt-5.4 (balanced)\n• /modelopus - gpt-5.5 (most capable)\n• /modeldefault - Use config default`, threadId);
     } else {
-      const modelName = currentModel === MODEL_HAIKU ? "Haiku" : currentModel === MODEL_SONNET ? "Sonnet" : currentModel === MODEL_OPUS ? "Opus" : currentModel;
-      await sendMessage(config.token, chatId, `📊 Current model: **${modelName}**\n\nAvailable:\n• /modelhaiku - Fastest, least capable\n• /modelsonnet - Balanced\n• /modelopus - Most capable, slower\n• /modeldefault - Use config default (${defaultModel})`, threadId);
+      await sendMessage(config.token, chatId, `📊 Current model: **${currentModel}**\n\nAvailable:\n• /modelhaiku - gpt-5.4-mini (fast)\n• /modelsonnet - gpt-5.4 (balanced)\n• /modelopus - gpt-5.5 (most capable)\n• /modeldefault - Use config default (${defaultModel})`, threadId);
     }
     return;
   }
 
   if (command === "/modelhaiku") {
-    chatModels.set(chatId, MODEL_HAIKU);
-    await sendMessage(config.token, chatId, "⚡ Switched to Haiku - fastest responses, less capable.", threadId);
+    chatModels.set(chatId, MODEL_FAST);
+    await sendMessage(config.token, chatId, `⚡ Switched to ${MODEL_FAST}.`, threadId);
     return;
   }
 
   if (command === "/modelsonnet") {
-    chatModels.set(chatId, MODEL_SONNET);
-    await sendMessage(config.token, chatId, "⚖️ Switched to Sonnet - balanced speed and capability.", threadId);
+    chatModels.set(chatId, MODEL_BALANCED);
+    await sendMessage(config.token, chatId, `⚖️ Switched to ${MODEL_BALANCED}.`, threadId);
     return;
   }
 
   if (command === "/modelopus") {
-    chatModels.set(chatId, MODEL_OPUS);
-    await sendMessage(config.token, chatId, "🧠 Switched to Opus - most capable, slower responses.", threadId);
+    chatModels.set(chatId, MODEL_CAPABLE);
+    await sendMessage(config.token, chatId, `🧠 Switched to ${MODEL_CAPABLE}.`, threadId);
     return;
   }
 
@@ -1305,7 +1319,7 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     return;
   }
 
-  // If rate-limited, reply immediately without calling Claude
+  // If rate-limited, reply immediately without calling Codex
   if (isRateLimited()) {
     const resetAt = new Date(getRateLimitResetAt());
     const resetStr = resetAt.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", timeZone: "UTC" });
@@ -1385,6 +1399,15 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
 
     const promptParts = [`[Telegram from ${label}]`];
     if (threadId) promptParts.push(`[thread:${threadId}]`);
+    const repliedText = message.reply_to_message?.text ?? message.reply_to_message?.caption;
+    const quotedExcerpt = message.quote?.text;
+    if (quotedExcerpt || repliedText) {
+      const fromBot = botId != null && message.reply_to_message?.from?.id === botId;
+      const who = fromBot
+        ? "your own earlier message"
+        : `a message from ${message.reply_to_message?.from?.first_name ?? "someone"}`;
+      promptParts.push(`In reply to ${who}: ${wrapUntrusted("replied-message", quotedExcerpt ?? repliedText!, 2000)}`);
+    }
     if (skillContext) {
       // Strip the slash command from the message text and pass remaining args
       const args = text.trim().slice(command!.length).trim();
@@ -1449,9 +1472,9 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     let streamMsgId: number | null = null;
     let hadToolLines = false;
     if (busy) {
-      await sendMessage(config.token, chatId, "Claude is busy — try again in a moment, or use /fork for a quick parallel task.", threadId);
-      return;
-    } else {
+      await sendMessage(config.token, chatId, "⏳ Codex is busy — your message is queued and will run after the current one finishes. Use /fork for a quick parallel task, or /kill to cancel what's running.", threadId);
+    }
+    {
       const stream = makeStreamCallback(config.token, chatId, threadId, { verbose });
       result = await runUserMessage("telegram", prefixedPrompt, sessionKey, undefined, stream.onChunk, stream.onToolEvent, modelOverride);
       const streamResult = await stream.waitForStreamMsg();
@@ -1637,7 +1660,7 @@ async function handleCallbackQuery(query: TelegramCallbackQuery): Promise<void> 
       }).catch(() => {});
     }
 
-    // Inject button press as a new user message to the running Claude session
+    // Inject button press as a new user message to the running Codex session
     const chatId = query.message?.chat.id ?? query.from.id;
     const threadId = query.message?.message_thread_id;
     try {
@@ -1689,12 +1712,12 @@ async function registerBotCommands(token: string): Promise<void> {
       { command: "compact", description: "🗜️ Reduce context size" },
       // Model selection
       { command: "model", description: "📊 Show current model and options" },
-      { command: "modelhaiku", description: "⚡ Switch to Haiku (fastest)" },
-      { command: "modelsonnet", description: "⚖️ Switch to Sonnet (balanced)" },
-      { command: "modelopus", description: "🧠 Switch to Opus (most capable)" },
+      { command: "modelhaiku", description: "⚡ Switch to gpt-5.4-mini" },
+      { command: "modelsonnet", description: "⚖️ Switch to gpt-5.4" },
+      { command: "modelopus", description: "🧠 Switch to gpt-5.5" },
       { command: "modeldefault", description: "🔄 Reset to config default model" },
       // Mode toggles
-      { command: "mode", description: "🔐 Get or set Claude permission mode" },
+      { command: "mode", description: "🔐 Get or set Codex permission mode" },
       { command: "verbose", description: "🔧 Toggle tool call display" },
       // Control
       { command: "fork", description: "🍴 Run parallel task" },
@@ -1734,14 +1757,19 @@ async function registerBotCommands(token: string): Promise<void> {
 
 let running = true;
 let isPolling = false;
+let activePollAbort: AbortController | null = null;
+let activePollPromise: Promise<void> | null = null;
 // Monotonically increasing counter. Each startPolling() call captures the
 // value at the time it starts. The poll loop checks it after every await so
 // a stale loop exits cleanly when stopPolling() or a subsequent startPolling()
 // increments the counter, even if a long-poll request is still in flight.
 let pollingGeneration = 0;
 
-async function poll(generation: number): Promise<void> {
-  const config = getSettings().telegram;
+async function poll(
+  generation: number,
+  config: ReturnType<typeof getSettings>["telegram"],
+  signal?: AbortSignal,
+): Promise<void> {
   let offset = 0;
   try {
     const me = await callApi<{ ok: boolean; result: TelegramMe }>(config.token, "getMe");
@@ -1767,7 +1795,8 @@ async function poll(generation: number): Promise<void> {
       const data = await callApi<{ ok: boolean; result: TelegramUpdate[] }>(
         config.token,
         "getUpdates",
-        { offset, timeout: 30, allowed_updates: ["message", "my_chat_member", "callback_query"] }
+        { offset, timeout: 30, allowed_updates: ["message", "my_chat_member", "callback_query"] },
+        signal,
       );
 
       // Check generation after the in-flight long-poll request returns.
@@ -1805,6 +1834,11 @@ async function poll(generation: number): Promise<void> {
     } catch (err) {
       if (pollingGeneration !== generation) break;
       if (!running) break;
+      if (err instanceof TelegramApiError && err.status === 409) {
+        console.error("[Telegram] Polling stopped: Telegram reports another getUpdates consumer for this bot token.");
+        console.error("[Telegram] Use a unique bot token per receiving instance, or set telegram.receiveEnabled to false here.");
+        break;
+      }
       console.error(`[Telegram] Poll error: ${err instanceof Error ? err.message : err}`);
       await Bun.sleep(5000);
     }
@@ -1818,8 +1852,13 @@ async function poll(generation: number): Promise<void> {
 /** Send a message to a specific chat (used by heartbeat forwarding) */
 export { sendMessage };
 
-process.on("SIGTERM", () => { running = false; });
-process.on("SIGINT", () => { running = false; });
+function stopPollingSignal(): void {
+  running = false;
+  activePollAbort?.abort();
+}
+
+process.on("SIGTERM", stopPollingSignal);
+process.on("SIGINT", stopPollingSignal);
 
 async function runPendingResumeTelegram(): Promise<void> {
   const config = getSettings().telegram;
@@ -1843,40 +1882,64 @@ async function runPendingResumeTelegram(): Promise<void> {
   }
 }
 
-/** Start polling in-process (called by start.ts when token is configured) */
-export function startPolling(debug = false): void {
-  if (isPolling) return;
+/** Start polling in-process (called by start.ts when token is configured). */
+export async function startPolling(debug = false): Promise<boolean> {
+  if (isPolling || activePollPromise) return true;
+  const config = getSettings().telegram;
+  const lease = await acquireTelegramPollingLease(config.token);
+  if (lease.ok === false) {
+    const holder = lease.owner
+      ? `PID ${lease.owner.pid} in ${lease.owner.projectPath}`
+      : "another ClaudeClaw process";
+    console.error(`[Telegram] Receive disabled: ${holder} already polls this bot token.`);
+    console.error("[Telegram] Sending remains available. Use a unique bot token if both instances must receive messages.");
+    return false;
+  }
+
   running = true;
   isPolling = true;
   telegramDebug = debug;
   const gen = ++pollingGeneration;
-  (async () => {
-    await ensureProjectClaudeMd();
+  const controller = new AbortController();
+  activePollAbort = controller;
+  const task = (async () => {
+    await ensureProjectAgentsMd();
     await runPendingResumeTelegram().catch((err) =>
       console.error(`[Telegram] Pending resume failed: ${err instanceof Error ? err.message : err}`)
     );
-    await poll(gen);
-  })().catch((err) => {
+    await poll(gen, config, controller.signal);
+  })();
+  const trackedTask = task.catch((err) => {
     if (pollingGeneration === gen) {
       console.error(`[Telegram] Fatal: ${err}`);
-      isPolling = false;
     }
+  }).finally(async () => {
+    await lease.release();
+    if (pollingGeneration === gen) isPolling = false;
+    if (activePollAbort === controller) activePollAbort = null;
+    if (activePollPromise === trackedTask) activePollPromise = null;
   });
+  activePollPromise = trackedTask;
+  return true;
 }
 
-/** Stop polling in-process (called by start.ts when receiveEnabled is toggled off).
- *  Increments the generation token so the in-flight long-poll loop exits as soon
- *  as its current getUpdates call returns, even if running is briefly reset to true
- *  by a concurrent startPolling() call. */
-export function stopPolling(): void {
+/** Stop polling in-process and abort any in-flight getUpdates request. */
+export async function stopPolling(): Promise<void> {
   pollingGeneration++;
   running = false;
+  activePollAbort?.abort();
+  const task = activePollPromise;
+  if (task) await task.catch(() => {});
   isPolling = false;
 }
 
 /** Standalone entry point (bun run src/index.ts telegram) */
 export async function telegram() {
   await loadSettings();
-  await ensureProjectClaudeMd();
-  await poll(++pollingGeneration);
+  await ensureProjectAgentsMd();
+  if (!await startPolling()) {
+    process.exitCode = 1;
+    return;
+  }
+  if (activePollPromise) await activePollPromise;
 }

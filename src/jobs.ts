@@ -116,7 +116,7 @@ export async function loadJobs(): Promise<Job[]> {
     if (job.enabled !== false) jobs.push(job);
   }
 
-  // agents/ lives at project root (outside .claude/), so agent-managed jobs are writable by Claude Code.
+  // agents/ lives at project root, so agent-managed jobs are writable by Codex.
   let agentDirs: string[] = [];
   try {
     agentDirs = await readdir(getAgentsDir());
@@ -159,7 +159,7 @@ function resolveJobPath(jobName: string): string {
 /**
  * Snapshot a job file's frontmatter before execution.
  * Returns a restore function that re-applies the original frontmatter
- * if Claude overwrote or stripped it during the run.
+ * if Codex overwrote or stripped it during the run.
  */
 export async function snapshotJobFrontmatter(
   jobName: string

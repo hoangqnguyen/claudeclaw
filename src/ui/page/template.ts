@@ -227,7 +227,7 @@ ${pageStyles}
               <textarea
                 id="chat-input"
                 class="chat-input"
-                placeholder="Message Claude..."
+                placeholder="Message Codex..."
                 rows="1"
                 autocomplete="off"
               ></textarea>

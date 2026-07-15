@@ -1,11 +1,11 @@
 ---
 name: create-skill
-description: Create new skills for Claude Code. Use when users ask to create a skill, add a skill, make a new command, build a skill, add a slash command, create a plugin skill, or define a new automation. Trigger phrases include "create a skill", "new skill", "add a skill", "make a command", "build a skill", "I want a skill that", "add slash command", "create automation".
+description: Create new skills for Codex. Use when users ask to create a skill, add a skill, make a new command, build a skill, create a plugin skill, or define a new automation.
 ---
 
 # Create Skill
 
-Create new skills for Claude Code. Use `$ARGUMENTS` to determine what the user wants.
+Create new skills for Codex. Use the user's request to determine what they want.
 
 ## Skill File Format
 
@@ -14,18 +14,18 @@ A skill is a `SKILL.md` file inside a `skills/<skill-name>/` directory. It uses 
 ```markdown
 ---
 name: my-skill
-description: Short description of when to trigger this skill. Include trigger phrases so Claude knows when to activate it.
+description: Short description of when to trigger this skill. Include clear scope so Codex knows when to activate it.
 ---
 
 # Skill Title
 
-Instructions for what Claude should do when this skill is triggered.
+Instructions for what Codex should do when this skill is triggered.
 ```
 
 ### Key rules for SKILL.md:
 - **name**: lowercase, kebab-case (e.g. `my-skill`)
-- **description**: must include trigger phrases and keywords so Claude knows when to use it
-- The body contains the full instructions Claude will follow when the skill is invoked
+- **description**: must clearly state when Codex should and should not use it
+- The body contains the full instructions Codex will follow when the skill is invoked
 
 ## Scope
 
@@ -38,9 +38,9 @@ Skills can be created at two levels:
 - Use this when the skill is project-specific
 
 ### Global Level
-- Location: `~/.claude/skills/<skill-name>/SKILL.md`
+- Location: `~/.agents/skills/<skill-name>/SKILL.md`
 - Available across all projects
-- Requires write access to `~/.claude/`
+- Requires write access to `~/.agents/`
 - Use this when the skill should work everywhere
 
 ## Steps
@@ -49,14 +49,14 @@ Skills can be created at two levels:
 
 2. Based on their answers, generate the `SKILL.md` content:
    - Write a clear, descriptive `name` in kebab-case
-   - Write a `description` with plenty of trigger phrases so Claude knows when to activate it
-   - Write detailed body instructions for what Claude should do
+   - Write a concise `description` with clear activation scope
+   - Write detailed body instructions for what Codex should do
 
 3. Create the skill:
    - **Project level**: Write to `skills/<skill-name>/SKILL.md` relative to project root
-   - **Global level**: Write to `~/.claude/skills/<skill-name>/SKILL.md`
+   - **Global level**: Write to `~/.agents/skills/<skill-name>/SKILL.md`
 
 4. Confirm creation and show the user:
    - The skill name and path
-   - How to invoke it: `/<plugin-name>:<skill-name>` or just by asking naturally (Claude auto-triggers based on description)
+   - How to invoke it: mention `$<skill-name>` or ask naturally (Codex can auto-trigger based on the description)
    - Remind them the skill is available immediately — no restart needed

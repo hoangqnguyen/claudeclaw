@@ -1,6 +1,5 @@
 import { mkdir, readFile, writeFile, realpath } from "fs/promises";
-import { join, dirname, resolve, sep } from "path";
-import { execSync } from "child_process";
+import { dirname, join, resolve, sep } from "path";
 import { existsSync, writeFileSync, mkdirSync, readFileSync } from "fs";
 import {
   getSession,
@@ -29,6 +28,7 @@ import { buildClockPromptPrefix } from "./timezone";
 import { selectModel } from "./model-router";
 import { recordResult, abortReason, clearSession, startSession } from "./watchdog";
 import { getPluginManager, type EventContext } from "./plugins";
+import { buildCodexArgs, buildCodexPrompt, parseCodexEvent } from "./codex-cli";
 
 const LOGS_DIR = join(process.cwd(), ".claude/claudeclaw/logs");
 const ACTIVE_RUNS_FILE = join(process.cwd(), ".claude/claudeclaw/active-runs");
@@ -38,41 +38,12 @@ const PROMPTS_DIR = join(import.meta.dir, "..", "prompts");
 const HEARTBEAT_PROMPT_FILE = join(PROMPTS_DIR, "heartbeat", "HEARTBEAT.md");
 // Project-level prompt overrides live here (gitignored, user-owned)
 const PROJECT_PROMPTS_DIR = join(process.cwd(), ".claude", "claudeclaw", "prompts");
-const PROJECT_CLAUDE_MD = join(process.cwd(), "CLAUDE.md");
-const LEGACY_PROJECT_CLAUDE_MD = join(process.cwd(), ".claude", "CLAUDE.md");
-const CLAUDECLAW_BLOCK_START = "<!-- claudeclaw:managed:start -->";
-const CLAUDECLAW_BLOCK_END = "<!-- claudeclaw:managed:end -->";
-
-/**
- * On Windows, `claude` resolves to `claude.cmd`, a batch wrapper that must
- * be run through cmd.exe (8191-char command-line limit). Resolving the
- * underlying `claude.exe` lets us call it directly via CreateProcessW
- * (32767-char limit). Required because --append-system-prompt + prompt
- * files + CLAUDE.md can easily exceed 8K.
- */
-function resolveClaudeExecutable(): string {
-  if (process.platform !== "win32") return "claude";
-  try {
-    const out = execSync("where claude", { encoding: "utf8" });
-    const cmdPath = out
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .find((s) => s.toLowerCase().endsWith(".cmd"));
-    if (!cmdPath) return "claude";
-    const exePath = join(
-      dirname(cmdPath),
-      "node_modules",
-      "@anthropic-ai",
-      "claude-code",
-      "bin",
-      "claude.exe"
-    );
-    return existsSync(exePath) ? exePath : "claude";
-  } catch {
-    return "claude";
-  }
-}
-const CLAUDE_EXECUTABLE = resolveClaudeExecutable();
+const PROJECT_AGENTS_MD = join(process.cwd(), "AGENTS.md");
+const LEGACY_PROJECT_INSTRUCTIONS = join(process.cwd(), "CLAUDE.md");
+const CODEXCLAW_BLOCK_START = "<!-- codexclaw:managed:start -->";
+const CODEXCLAW_BLOCK_END = "<!-- codexclaw:managed:end -->";
+// Kept as the first argv element in the small legacy-shaped invocation builder below.
+const CODEX_EXECUTABLE = "codex";
 
 /**
  * Compact configuration.
@@ -82,34 +53,9 @@ const CLAUDE_EXECUTABLE = resolveClaudeExecutable();
 const COMPACT_WARN_THRESHOLD = 25;
 const COMPACT_TIMEOUT_ENABLED = true;
 
-/**
- * Build a sanitized env for spawning the `claude` CLI as a long-running daemon
- * subprocess. Drops env vars injected by a parent Claude Code / Claude Desktop
- * session that break detached child auth:
- *
- * - `CLAUDECODE`: marks "we're nested inside Claude Code" — confuses the CLI's
- *   reentry detection and triggers transcript-aware behaviour we don't want.
- * - `CLAUDE_CODE_OAUTH_TOKEN`: the parent's frozen OAuth access token. Without
- *   the matching refresh token (which lives in the platform-native credential
- *   store, not the env), it expires after ~8h and the daemon's spawned `claude`
- *   processes start returning HTTP 401 silently. Stripping it lets the CLI
- *   fall back to the credential store on each platform — Keychain on macOS,
- *   `~/.claude/.credentials.json` on Linux/WSL2, Credential Manager on Windows
- *   — which handles refresh automatically.
- * - `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`: tells the CLI "the host process
- *   manages provider auth — don't read local credentials." In a detached
- *   daemon there is no host to consult; the CLI errors with `Not logged in`.
- *
- * Cross-platform note: the helper just deletes keys from the inherited env
- * object — no shell, no OS-specific calls. The `claude` CLI it spawns then
- * resolves credentials using its own per-platform code path.
- */
+/** Let child Codex processes select their own persisted or explicitly supplied session. */
 function cleanSpawnEnv(): Record<string, string> {
-  const stripped = new Set([
-    "CLAUDECODE",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
-  ]);
+  const stripped = new Set(["CODEX_THREAD_ID", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE"]);
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (stripped.has(key)) continue;
@@ -163,37 +109,11 @@ export interface AgentStreamEvent {
 
 const RATE_LIMIT_PATTERN = /you(?:'|')ve hit your limit|out of extra usage/i;
 const RATE_LIMIT_RESET_PATTERN = /resets?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*\(?\s*UTC\s*\)?/i;
-const SIGNATURE_ERROR = /Invalid.*signature.*thinking block/i;
-
-// Claude Code prints this when --resume references a session it no longer
-// has on disk (cleared, expired, compacted away, or moved to another machine).
-// When we see it, the cached session ID is dead and the only recovery is to
-// drop --resume and start fresh.
-const STALE_SESSION_PATTERN = /No conversation found with session ID/i;
+const SIGNATURE_ERROR = /(?:invalid|corrupt).*(?:session|rollout)/i;
+const STALE_SESSION_PATTERN = /(?:session|conversation|thread).*(?:not found|no longer exists|does not exist)|failed to (?:find|load).*(?:session|rollout)/i;
 
 function isStaleSessionError(stdout: string, stderr: string): boolean {
   return STALE_SESSION_PATTERN.test(stderr) || STALE_SESSION_PATTERN.test(stdout);
-}
-
-/** Strip --resume <id> from a claude argv list so it runs as a brand-new session. */
-function stripResume(args: string[]): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--resume") {
-      i += 1; // skip the session id that follows
-      continue;
-    }
-    out.push(args[i]!);
-  }
-  return out;
-}
-
-/** Replace the value following --output-format (returns a modified copy). */
-function withOutputFormat(args: string[], format: string): string[] {
-  const out = [...args];
-  const idx = out.indexOf("--output-format");
-  if (idx >= 0 && idx + 1 < out.length) out[idx + 1] = format;
-  return out;
 }
 
 // --- Rate limit state ---
@@ -323,16 +243,9 @@ function isNotFoundError(error: unknown): boolean {
   return /enoent|no such file or directory/i.test(message);
 }
 
-function buildChildEnv(baseEnv: Record<string, string>, model: string, api: string): Record<string, string> {
+function buildChildEnv(baseEnv: Record<string, string>, _model: string, api: string): Record<string, string> {
   const childEnv: Record<string, string> = { ...baseEnv };
-  const normalizedModel = model.trim().toLowerCase();
-
-  if (api.trim()) childEnv.ANTHROPIC_AUTH_TOKEN = api.trim();
-
-  if (normalizedModel === "glm") {
-    childEnv.ANTHROPIC_BASE_URL = "https://api.z.ai/api/anthropic";
-    childEnv.API_TIMEOUT_MS = "3000000";
-  }
+  if (api.trim()) childEnv.CODEX_API_KEY = api.trim();
 
   return childEnv;
 }
@@ -348,7 +261,7 @@ function buildChildEnv(baseEnv: Record<string, string>, model: string, api: stri
  *   "job"       → settings.timeouts.job       (default 30 min)
  *   anything else (bootstrap, trigger, chat…) → settings.timeouts.default (default 5 min)
  *
- * Use execClaude's `timeoutCategory` param to pass the category separately from
+ * Use execCodex's `timeoutCategory` param to pass the category separately from
  * the display/log/session name (e.g. scheduled jobs use job.name for the session
  * ID but pass "job" as the category so they get timeouts.job, not timeouts.default).
  */
@@ -368,7 +281,7 @@ function resolveTimeoutMs(name: string): number {
 }
 
 // Cap stdout/stderr to prevent unbounded memory growth.
-// 10 MB is far beyond any real Claude response; protects against runaway streams only.
+// 10 MB is far beyond any real Codex response; protects against runaway streams only.
 const MAX_OUTPUT_BYTES = 10 * 1024 * 1024;
 
 async function collectStream(stream: ReadableStream<Uint8Array>, maxBytes: number): Promise<string> {
@@ -404,8 +317,37 @@ async function collectStream(stream: ReadableStream<Uint8Array>, maxBytes: numbe
   return new TextDecoder().decode(merged);
 }
 
+function readArg(args: string[], flag: string): string | undefined {
+  const index = args.indexOf(flag);
+  return index >= 0 ? args[index + 1] : undefined;
+}
 
-async function runClaudeOnce(
+function translateCodexInvocation(baseArgs: string[], model: string): { args: string[]; prompt: string } {
+  const prompt = readArg(baseArgs, "-p") ?? "";
+  const sessionId = readArg(baseArgs, "--resume");
+  const context = readArg(baseArgs, "--append-system-prompt");
+  const securityArgs: string[] = [];
+
+  for (let i = 0; i < baseArgs.length; i++) {
+    if ((baseArgs[i] === "--sandbox" || baseArgs[i] === "-c") && baseArgs[i + 1]) {
+      securityArgs.push(baseArgs[i]!, baseArgs[++i]!);
+    }
+  }
+
+  return {
+    args: buildCodexArgs({ sessionId, model, securityArgs }),
+    prompt: buildCodexPrompt(prompt, context ? [context] : []),
+  };
+}
+
+function sendPrompt(proc: ReturnType<typeof Bun.spawn>, prompt: string): void {
+  const stdin = proc.stdin as { write(data: string): unknown; end(): unknown };
+  stdin.write(prompt);
+  stdin.end();
+}
+
+
+async function runCodexOnce(
   baseArgs: string[],
   model: string,
   api: string,
@@ -413,21 +355,21 @@ async function runClaudeOnce(
   timeoutMs: number = DEFAULT_SESSION_TIMEOUT_MS,
   cwd?: string
 ): Promise<{ rawStdout: string; stderr: string; exitCode: number }> {
-  const args = [...baseArgs];
-  const normalizedModel = model.trim().toLowerCase();
-  if (model.trim() && normalizedModel !== "glm") args.push("--model", model.trim());
+  const invocation = translateCodexInvocation(baseArgs, model);
 
-  const proc = Bun.spawn(args, {
+  const proc = Bun.spawn(invocation.args, {
+    stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
     env: buildChildEnv(baseEnv, model, api),
     ...(cwd ? { cwd } : {}),
   });
+  sendPrompt(proc, invocation.prompt);
 
   mainActiveProcs.add(proc);
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
   const timeoutPromise = new Promise<never>((_, reject) => {
-    timeoutId = setTimeout(() => reject(new Error(`Claude session timed out after ${timeoutMs / 1000}s`)), timeoutMs);
+    timeoutId = setTimeout(() => reject(new Error(`Codex session timed out after ${timeoutMs / 1000}s`)), timeoutMs);
   });
 
   try {
@@ -466,13 +408,8 @@ async function runClaudeOnce(
   }
 }
 
-// Runs claude with --output-format stream-json --verbose, reading NDJSON events as they
-// arrive rather than buffering the full stdout. This allows the parent process to remain
-// responsive while Claude orchestrates subagents via the Task tool — each subagent emits
-// events through the parent's stdout stream, so the process stays alive and producing
-// output until all agents finish. Returns the final result text and the session ID
-// captured from the stream/init event.
-async function runClaudeStream(
+// Read `codex exec --json` events incrementally so messaging channels remain responsive.
+async function runCodexStream(
   baseArgs: string[],
   model: string,
   api: string,
@@ -482,16 +419,16 @@ async function runClaudeStream(
   onChunk?: (text: string) => void,
   onToolEvent?: (line: string) => void
 ): Promise<{ rawStdout: string; stderr: string; exitCode: number; sessionId?: string }> {
-  const args = [...baseArgs];
-  const normalizedModel = model.trim().toLowerCase();
-  if (model.trim() && normalizedModel !== "glm") args.push("--model", model.trim());
+  const invocation = translateCodexInvocation(baseArgs, model);
 
-  const proc = Bun.spawn(args, {
+  const proc = Bun.spawn(invocation.args, {
+    stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
     env: buildChildEnv(baseEnv, model, api),
     ...(cwd ? { cwd } : {}),
   });
+  sendPrompt(proc, invocation.prompt);
 
   mainActiveProcs.add(proc);
   let sessionId: string | undefined;
@@ -499,9 +436,8 @@ async function runClaudeStream(
   let stderr = "";
 
   // Streaming state for onChunk/onToolEvent callbacks
-  let streamDelivered = "";
-  let streamLastMsgId = "";
-  const streamPendingToolCalls = new Map<string, string>();
+  let streamHasText = false;
+  const eventErrors: string[] = [];
 
   const readStdout = async () => {
     const reader = proc.stdout.getReader();
@@ -516,50 +452,19 @@ async function runClaudeStream(
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed) continue;
-        try {
-          const event = JSON.parse(trimmed) as Record<string, unknown>;
-          if ((event.type === "system" || event.type === "result") && typeof event.session_id === "string") {
-            sessionId = event.session_id;
+        const event = parseCodexEvent(trimmed);
+        if (!event) continue;
+        if (event.sessionId) sessionId = event.sessionId;
+        if (event.text !== undefined) {
+          resultText = event.text;
+          if (onChunk) {
+            if (streamHasText) onChunk("\n");
+            onChunk(event.text);
+            streamHasText = true;
           }
-          if (event.type === "result" && typeof event.result === "string") {
-            resultText = event.result;
-          }
-          // Emit streaming callbacks if provided
-          if ((onChunk || onToolEvent) && event.type === "assistant" && (event.message as any)?.content) {
-            const msg = event.message as any;
-            const msgId: string = msg.id ?? "";
-            if (msgId !== streamLastMsgId) {
-              if (onChunk && streamDelivered) onChunk("\n");
-              streamDelivered = "";
-              streamLastMsgId = msgId;
-            }
-            let full = "";
-            for (const block of msg.content) {
-              if (block.type === "text" && typeof block.text === "string") {
-                full += block.text;
-              } else if (block.type === "tool_use" && onToolEvent) {
-                streamPendingToolCalls.set(block.id, block.name);
-                onToolEvent(`● ${formatToolCallSummary(block.name, block.input ?? {})}`);
-              }
-            }
-            if (onChunk && full.length > streamDelivered.length) {
-              onChunk(full.slice(streamDelivered.length));
-              streamDelivered = full;
-            }
-          }
-          if (onToolEvent && event.type === "user") {
-            for (const block of (event.message as any)?.content ?? []) {
-              if (block.type === "tool_result") {
-                const toolName = streamPendingToolCalls.get(block.tool_use_id) ?? "?";
-                streamPendingToolCalls.delete(block.tool_use_id);
-                const text = extractToolResultText(block.content);
-                const firstLine = text.split("\n")[0].slice(0, 80);
-                const summary = block.is_error ? `Error: ${firstLine}` : (firstLine || "done");
-                onToolEvent(`  ⎿  [${toolName}] ${summary}`);
-              }
-            }
-          }
-        } catch {}
+        }
+        if (event.toolLine && onToolEvent) onToolEvent(event.toolLine);
+        if (event.error) eventErrors.push(event.error);
       }
     }
   };
@@ -570,7 +475,7 @@ async function runClaudeStream(
 
   let streamJsonTimeoutId: ReturnType<typeof setTimeout> | null = null;
   const timeoutPromise = new Promise<never>((_, reject) => {
-    streamJsonTimeoutId = setTimeout(() => reject(new Error(`Claude session timed out after ${timeoutMs / 1000}s`)), timeoutMs);
+    streamJsonTimeoutId = setTimeout(() => reject(new Error(`Codex session timed out after ${timeoutMs / 1000}s`)), timeoutMs);
   });
 
   try {
@@ -581,7 +486,12 @@ async function runClaudeStream(
     if (streamJsonTimeoutId) clearTimeout(streamJsonTimeoutId);
     await proc.exited;
     mainActiveProcs.delete(proc);
-    return { rawStdout: resultText, stderr: stderr.trim(), exitCode: proc.exitCode ?? 1, sessionId };
+    return {
+      rawStdout: resultText,
+      stderr: [stderr.trim(), ...eventErrors].filter(Boolean).join("\n"),
+      exitCode: proc.exitCode ?? 1,
+      sessionId,
+    };
   } catch (err) {
     if (streamJsonTimeoutId) clearTimeout(streamJsonTimeoutId);
     mainActiveProcs.delete(proc);
@@ -591,141 +501,6 @@ async function runClaudeStream(
     console.error(`[${new Date().toLocaleTimeString()}] ${message}`);
     return { rawStdout: "", stderr: message, exitCode: 124, sessionId };
   }
-}
-
-function formatToolCallSummary(name: string, input: Record<string, unknown>): string {
-  const s = (v: unknown, max = 50) => String(v ?? "").slice(0, max);
-  switch (name) {
-    case "Write":
-    case "Edit":
-    case "Read":    return `${name}(${s(input.file_path)})`;
-    case "Bash":    return `Bash(${s(input.command, 60)})`;
-    case "Grep":    return `Grep(${s(input.pattern)} in ${s(input.path ?? ".")})`;
-    case "Glob":    return `Glob(${s(input.pattern)})`;
-    case "WebSearch": return `WebSearch(${s(input.query)})`;
-    case "WebFetch":  return `WebFetch(${s(input.url, 60)})`;
-    default:        return `${name}(...)`;
-  }
-}
-
-function extractToolResultText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return (content as Array<{ type?: string; text?: string }>)
-      .filter(b => b.type === "text")
-      .map(b => b.text ?? "")
-      .join("");
-  }
-  return String(content ?? "");
-}
-
-/**
- * Run claude with --output-format stream-json, emitting text chunks via onChunk
- * and tool call/result lines via onToolEvent as they arrive.
- * Session ID and final result come from the result event.
- * Unlike runClaudeStream, this function is for real-time delivery to external surfaces
- * (e.g. Telegram streaming) and does NOT use a timeout — callers must handle that.
- */
-async function runClaudeStreaming(
-  baseArgs: string[],
-  model: string,
-  api: string,
-  baseEnv: Record<string, string>,
-  onChunk?: (text: string) => void,
-  onToolEvent?: (line: string) => void
-): Promise<{ result: string; stderr: string; exitCode: number; sessionId?: string; isRateLimit: boolean }> {
-  const args = [...baseArgs];
-  const normalizedModel = model.trim().toLowerCase();
-  if (model.trim() && normalizedModel !== "glm") args.push("--model", model.trim());
-
-  const proc = Bun.spawn(args, {
-    stdout: "pipe",
-    stderr: "pipe",
-    env: buildChildEnv(baseEnv, model, api),
-  });
-
-  mainActiveProcs.add(proc);
-  const stderrPromise = new Response(proc.stderr).text();
-
-  let finalResult = "";
-  let sessionId: string | undefined;
-  let isRateLimit = false;
-  let delivered = ""; // text already sent to onChunk for the current message
-  let lastMsgId = ""; // reset delivered tracking when a new assistant message starts
-  const pendingToolCalls = new Map<string, string>(); // tool_use_id → tool name
-
-  const reader = proc.stdout.getReader();
-  const decoder = new TextDecoder();
-  let buf = "";
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-
-    let nl: number;
-    while ((nl = buf.indexOf("\n")) !== -1) {
-      const line = buf.slice(0, nl).trim();
-      buf = buf.slice(nl + 1);
-      if (!line) continue;
-
-      try {
-        const event = JSON.parse(line);
-
-        if (event.type === "assistant" && event.message?.content) {
-          const msgId: string = event.message.id ?? "";
-          if (msgId !== lastMsgId) {
-            // Insert newline separator between assistant messages so text
-            // from successive turns doesn't merge onto one line.
-            if (onChunk && delivered) onChunk("\n");
-            delivered = "";
-            lastMsgId = msgId;
-          }
-          let full = "";
-          for (const block of event.message.content) {
-            if (block.type === "text" && typeof block.text === "string") {
-              full += block.text;
-            } else if (block.type === "tool_use" && onToolEvent) {
-              pendingToolCalls.set(block.id, block.name);
-              onToolEvent(`● ${formatToolCallSummary(block.name, block.input ?? {})}`);
-            }
-          }
-          if (onChunk && full.length > delivered.length) {
-            onChunk(full.slice(delivered.length));
-            delivered = full;
-          }
-        }
-
-        if (event.type === "user" && onToolEvent) {
-          for (const block of event.message?.content ?? []) {
-            if (block.type === "tool_result") {
-              const name = pendingToolCalls.get(block.tool_use_id) ?? "?";
-              pendingToolCalls.delete(block.tool_use_id);
-              const text = extractToolResultText(block.content);
-              const firstLine = text.split("\n")[0].slice(0, 80);
-              const summary = block.is_error ? `Error: ${firstLine}` : (firstLine || "done");
-              onToolEvent(`  ⎿  [${name}] ${summary}`);
-            }
-          }
-        }
-
-        if (event.type === "result") {
-          sessionId = event.session_id;
-          finalResult = typeof event.result === "string" ? event.result : finalResult;
-          isRateLimit = RATE_LIMIT_PATTERN.test(finalResult);
-        }
-      } catch {}
-    }
-  }
-
-  await proc.exited;
-  mainActiveProcs.delete(proc);
-
-  const stderr = await stderrPromise;
-  // Also check stderr for rate limit signals
-  if (!isRateLimit) isRateLimit = RATE_LIMIT_PATTERN.test(stderr);
-
-  return { result: finalResult, stderr, exitCode: proc.exitCode ?? 1, sessionId, isRateLimit };
 }
 
 const PROJECT_DIR = process.cwd();
@@ -758,7 +533,7 @@ export function agentDirKey(rawName: string, threadId: string): string {
   return `${slug}${suffix}`;
 }
 
-// Returns the working directory for a named agent's Claude spawn.
+// Returns the working directory for a named agent's Codex spawn.
 // Works with any agent name — Discord-generated keys (from agentDirKey) or
 // raw filesystem directory names used by scheduled jobs.
 // Security: uses realpath() after mkdir so symlinks are resolved before the
@@ -795,34 +570,37 @@ const DIR_SCOPE_PROMPT = [
   "If a request requires accessing files outside the project, refuse and explain why.",
 ].join("\n");
 
-export async function ensureProjectClaudeMd(): Promise<void> {
-  // Preflight-only initialization: never rewrite an existing project CLAUDE.md.
-  if (existsSync(PROJECT_CLAUDE_MD)) return;
+export async function ensureProjectAgentsMd(): Promise<void> {
+  // Preflight-only initialization: never rewrite an existing project AGENTS.md.
+  if (existsSync(PROJECT_AGENTS_MD)) return;
 
   const promptContent = (await loadPrompts()).trim();
   const managedBlock = [
-    CLAUDECLAW_BLOCK_START,
+    CODEXCLAW_BLOCK_START,
     promptContent,
-    CLAUDECLAW_BLOCK_END,
+    CODEXCLAW_BLOCK_END,
   ].join("\n");
 
   let content = "";
 
-  if (existsSync(LEGACY_PROJECT_CLAUDE_MD)) {
+  if (existsSync(LEGACY_PROJECT_INSTRUCTIONS)) {
     try {
-      const legacy = await readFile(LEGACY_PROJECT_CLAUDE_MD, "utf8");
-      content = legacy.trim();
+      const legacy = await readFile(LEGACY_PROJECT_INSTRUCTIONS, "utf8");
+      content = legacy
+        .replaceAll("<!-- claudeclaw:managed:start -->", CODEXCLAW_BLOCK_START)
+        .replaceAll("<!-- claudeclaw:managed:end -->", CODEXCLAW_BLOCK_END)
+        .trim();
     } catch (e) {
-      console.error(`[${new Date().toLocaleTimeString()}] Failed to read legacy .claude/CLAUDE.md:`, e);
+      console.error(`[${new Date().toLocaleTimeString()}] Failed to read legacy CLAUDE.md:`, e);
       return;
     }
   }
 
   const normalized = content.trim();
   const hasManagedBlock =
-    normalized.includes(CLAUDECLAW_BLOCK_START) && normalized.includes(CLAUDECLAW_BLOCK_END);
+    normalized.includes(CODEXCLAW_BLOCK_START) && normalized.includes(CODEXCLAW_BLOCK_END);
   const managedPattern = new RegExp(
-    `${CLAUDECLAW_BLOCK_START}[\\s\\S]*?${CLAUDECLAW_BLOCK_END}`,
+    `${CODEXCLAW_BLOCK_START}[\\s\\S]*?${CODEXCLAW_BLOCK_END}`,
     "m"
   );
 
@@ -833,9 +611,9 @@ export async function ensureProjectClaudeMd(): Promise<void> {
       : `${managedBlock}\n`;
 
   try {
-    await writeFile(PROJECT_CLAUDE_MD, merged, "utf8");
+    await writeFile(PROJECT_AGENTS_MD, merged, "utf8");
   } catch (e) {
-    console.error(`[${new Date().toLocaleTimeString()}] Failed to write project CLAUDE.md:`, e);
+    console.error(`[${new Date().toLocaleTimeString()}] Failed to write project AGENTS.md:`, e);
   }
 }
 
@@ -867,32 +645,15 @@ export function setPermissionMode(mode: PermissionMode): void {
 
 function buildSecurityArgs(security: SecurityConfig): string[] {
   const permissionMode = getPermissionMode();
-  const args: string[] = permissionMode === "bypassPermissions"
-    ? ["--dangerously-skip-permissions"]
-    : ["--permission-mode", permissionMode];
-
-  switch (security.level) {
-    case "locked":
-      args.push("--tools", "Read,Grep,Glob");
-      break;
-    case "strict":
-      args.push("--disallowedTools", "Bash,WebSearch,WebFetch");
-      break;
-    case "moderate":
-      // all tools available, scoped to project dir via system prompt
-      break;
-    case "unrestricted":
-      // all tools, no directory restriction
-      break;
+  const sandbox = permissionMode === "plan" || security.level === "locked" || security.level === "strict"
+    ? "read-only"
+    : security.level === "unrestricted"
+      ? "danger-full-access"
+      : "workspace-write";
+  const args = ["--sandbox", sandbox];
+  if (security.level === "locked" || security.level === "strict") {
+    args.push("-c", 'web_search="disabled"');
   }
-
-  if (security.allowedTools.length > 0) {
-    args.push("--allowedTools", security.allowedTools.join(" "));
-  }
-  if (security.disallowedTools.length > 0) {
-    args.push("--disallowedTools", security.disallowedTools.join(" "));
-  }
-
   return args;
 }
 
@@ -948,13 +709,13 @@ export async function runCompact(
   cwd?: string
 ): Promise<boolean> {
   const compactArgs = [
-    CLAUDE_EXECUTABLE, "-p", "/compact",
+    CODEX_EXECUTABLE, "-p", "/compact",
     "--output-format", "text",
     "--resume", sessionId,
     ...securityArgs,
   ];
   console.log(`[${new Date().toLocaleTimeString()}] Running /compact on session ${sessionId.slice(0, 8)}...`);
-  const result = await runClaudeOnce(compactArgs, model, api, baseEnv, timeoutMs, cwd);
+  const result = await runCodexOnce(compactArgs, model, api, baseEnv, timeoutMs, cwd);
   const success = result.exitCode === 0;
   console.log(`[${new Date().toLocaleTimeString()}] Compact ${success ? "succeeded" : `failed (exit ${result.exitCode})`}`);
   return success;
@@ -1019,7 +780,7 @@ export async function compactCurrentThreadSession(
     : { success: false, message: `❌ Compact failed (${existing.sessionId.slice(0, 8)})` };
 }
 
-async function execClaude(
+async function execCodex(
   name: string,
   prompt: string,
   threadId?: string,
@@ -1090,38 +851,32 @@ async function execClaude(
     `[${new Date().toLocaleTimeString()}] Running: ${name} (${isNew ? "new session" : `resume ${existing.sessionId.slice(0, 8)}`}, security: ${security.level}, timeout: ${timeoutMs / 60_000}m)`
   );
 
-  // Plugins: before_agent_start — fired before Claude is invoked.
+  // Plugins: before_agent_start — fired before Codex is invoked.
   const pm = getPluginManager();
   const ctx = pluginCtx(threadId, agentName);
   if (pm) await pm.emit("before_agent_start", { prompt }, ctx);
 
-  // stream-json emits NDJSON events as Claude works, including during subagent (Task tool)
-  // orchestration. This keeps the process alive and producing output rather than silently
-  // blocking until all spawned agents finish. --verbose is required for stream-json in
-  // print (-p) mode. Session ID is captured from the system/init event; the final result
-  // text comes from the result event — no separate output format needed for new vs resumed.
-  const args = [CLAUDE_EXECUTABLE, "-p", prompt, "--output-format", "stream-json", "--verbose", ...securityArgs];
+  // The adapter captures the thread id and final agent message from Codex JSONL events.
+  const args = [CODEX_EXECUTABLE, "-p", prompt, "--output-format", "stream-json", "--verbose", ...securityArgs];
 
   if (!isNew) {
     args.push("--resume", existing.sessionId);
   }
 
-  // Build the appended system prompt: CLAUDE.md + directory scoping
-  // This is passed on EVERY invocation (not just new sessions) because
-  // --append-system-prompt does not persist across --resume.
-  // Prompt files (IDENTITY.md, USER.md, SOUL.md) are already embedded in
-  // CLAUDE.md by ensureProjectClaudeMd(), which runs before every call.
+  // Build per-run context. Codex also discovers AGENTS.md natively.
+  // This is passed on every invocation so dynamic plugin context stays current.
+  // Prompt files (IDENTITY.md, USER.md, SOUL.md) are embedded in AGENTS.md.
   const appendParts: string[] = [
-    "You are running inside ClaudeClaw.",
+    "You are running inside ClaudeClaw through the Codex CLI.",
   ];
 
   if (rotationSummary) appendParts.push(`Context from the previous session:\n\n${rotationSummary}`);
 
   try {
-    const claudeMd = await Bun.file(PROJECT_CLAUDE_MD).text();
-    if (claudeMd.trim()) appendParts.push(claudeMd.trim());
+    const agentsMd = await Bun.file(PROJECT_AGENTS_MD).text();
+    if (agentsMd.trim()) appendParts.push(agentsMd.trim());
   } catch (e) {
-    console.error(`[${new Date().toLocaleTimeString()}] Failed to read project CLAUDE.md:`, e);
+    console.error(`[${new Date().toLocaleTimeString()}] Failed to read project AGENTS.md:`, e);
   }
 
   // Plugins: before_prompt_build — lets plugins inject system context
@@ -1141,23 +896,23 @@ async function execClaude(
   const baseEnv = cleanSpawnEnv();
   const spawnCwd = agentName ? await ensureAgentDir(agentName) : undefined;
 
-  let exec = await runClaudeStream(args, primaryConfig.model, primaryConfig.api, baseEnv, timeoutMs, spawnCwd, onChunk, onToolEvent);
+  let exec = await runCodexStream(args, primaryConfig.model, primaryConfig.api, baseEnv, timeoutMs, spawnCwd, onChunk, onToolEvent);
   const primaryRateLimit = extractRateLimitMessage(exec.rawStdout, exec.stderr);
   let usedFallback = false;
 
   if (primaryRateLimit && hasModelConfig(fallbackConfig) && !sameModelConfig(primaryConfig, fallbackConfig)) {
     console.warn(
-      `[${new Date().toLocaleTimeString()}] Claude limit reached; retrying with fallback${fallbackConfig.model ? ` (${fallbackConfig.model})` : ""}...`
+      `[${new Date().toLocaleTimeString()}] Codex limit reached; retrying with fallback${fallbackConfig.model ? ` (${fallbackConfig.model})` : ""}...`
     );
     const fallbackSession = await getFallbackSession(agentName, threadId);
-    const fallbackArgs = [CLAUDE_EXECUTABLE, "-p", prompt, "--output-format", "stream-json", "--verbose", ...securityArgs];
+    const fallbackArgs = [CODEX_EXECUTABLE, "-p", prompt, "--output-format", "stream-json", "--verbose", ...securityArgs];
     if (fallbackSession) {
       fallbackArgs.push("--resume", fallbackSession.sessionId);
     }
     if (appendParts.length > 0) {
       fallbackArgs.push("--append-system-prompt", appendParts.join("\n\n"));
     }
-    exec = await runClaudeStream(fallbackArgs, fallbackConfig.model, fallbackConfig.api, baseEnv, timeoutMs, spawnCwd);
+    exec = await runCodexStream(fallbackArgs, fallbackConfig.model, fallbackConfig.api, baseEnv, timeoutMs, spawnCwd);
     usedFallback = true;
     let fallbackRateLimit = extractRateLimitMessage(exec.rawStdout, exec.stderr);
 
@@ -1169,7 +924,7 @@ async function execClaude(
         `[${new Date().toLocaleTimeString()}] Detected corrupted fallback session (thinking block signature mismatch). Reset${flabel}, retrying fallback fresh...`
       );
       const freshFallbackArgs = fallbackArgs.filter((a) => a !== "--resume" && a !== fallbackSession.sessionId);
-      exec = await runClaudeStream(freshFallbackArgs, fallbackConfig.model, fallbackConfig.api, baseEnv, timeoutMs, spawnCwd);
+      exec = await runCodexStream(freshFallbackArgs, fallbackConfig.model, fallbackConfig.api, baseEnv, timeoutMs, spawnCwd);
       fallbackRateLimit = extractRateLimitMessage(exec.rawStdout, exec.stderr);
       if (!fallbackRateLimit && exec.sessionId) {
         await createFallbackSession(exec.sessionId, agentName, threadId);
@@ -1209,7 +964,7 @@ async function execClaude(
     const freshArgs = args.filter((a) => a !== "--resume" && a !== existing?.sessionId);
     const fmtIdx = freshArgs.indexOf("--output-format");
     if (fmtIdx !== -1 && fmtIdx + 1 < freshArgs.length) freshArgs[fmtIdx + 1] = "stream-json";
-    exec = await runClaudeStream(freshArgs, primaryConfig.model, primaryConfig.api, baseEnv, timeoutMs, spawnCwd);
+    exec = await runCodexStream(freshArgs, primaryConfig.model, primaryConfig.api, baseEnv, timeoutMs, spawnCwd);
     rawStdout = exec.rawStdout;
     stderr = exec.stderr;
     exitCode = exec.exitCode;
@@ -1233,8 +988,7 @@ async function execClaude(
   let recoveredFromStale = false;
 
   // --- Stale session recovery ---
-  // Claude Code returns "No conversation found with session ID: <id>" when
-  // --resume points at a session it no longer has (cleared, expired, etc.).
+  // Codex returns an error when a cached session rollout can no longer be resumed.
   // Back up the dead ID, drop --resume, and retry as a new session so the
   // user isn't permanently stuck.
   if (
@@ -1257,9 +1011,9 @@ async function execClaude(
       await backupSession();
     }
 
-    const retryArgs = withOutputFormat(stripResume(args), "stream-json");
+    const retryArgs = args.filter((arg) => arg !== "--resume" && arg !== existing.sessionId);
     const retryConfig = usedFallback ? fallbackConfig : primaryConfig;
-    exec = await runClaudeStream(
+    exec = await runCodexStream(
       retryArgs,
       retryConfig.model,
       retryConfig.api,
@@ -1385,7 +1139,7 @@ async function execClaude(
 
     if (compactOk) {
       console.log(`[${new Date().toLocaleTimeString()}] Retrying ${name} after compact...`);
-      const retryExec = await runClaudeStream(args, primaryConfig.model, primaryConfig.api, baseEnv, timeoutMs, spawnCwd);
+      const retryExec = await runCodexStream(args, primaryConfig.model, primaryConfig.api, baseEnv, timeoutMs, spawnCwd);
       const retryResult: RunResult = {
         stdout: retryExec.rawStdout,
         stderr: retryExec.stderr,
@@ -1441,10 +1195,10 @@ export async function run(
   onChunk?: (text: string) => void,
   onToolEvent?: (line: string) => void
 ): Promise<RunResult> {
-  return enqueue(() => execClaude(name, prompt, threadId, modelOverride, timeoutMs, agentName, timeoutCategory, onChunk, onToolEvent), threadId);
+  return enqueue(() => execCodex(name, prompt, threadId, modelOverride, timeoutMs, agentName, timeoutCategory, onChunk, onToolEvent), threadId);
 }
 
-async function streamClaude(
+async function streamCodex(
   name: string,
   prompt: string,
   onChunk: (text: string) => void,
@@ -1453,7 +1207,7 @@ async function streamClaude(
 ): Promise<void> {
   await mkdir(LOGS_DIR, { recursive: true });
 
-  // Rotate the global session if thresholds are exceeded (mirrors the check in execClaude).
+  // Rotate the global session if thresholds are exceeded (mirrors the check in execCodex).
   let streamRotationSummary: string | null = null;
   const { session: streamSessionConfig } = getSettings();
   if (streamSessionConfig.autoRotate) {
@@ -1473,19 +1227,19 @@ async function streamClaude(
   if (streamPm) await streamPm.emit("before_agent_start", { prompt }, streamCtx);
 
   // stream-json gives us events as they happen — text before tool calls,
-  // so we can unblock the UI as soon as Claude acknowledges, not after sub-agents finish.
+  // so we can unblock the UI as soon as Codex acknowledges, not after sub-agents finish.
   // --verbose is required for stream-json to produce output in -p (print) mode.
-  const args = [CLAUDE_EXECUTABLE, "-p", prompt, "--output-format", "stream-json", "--verbose", ...securityArgs];
+  const args = [CODEX_EXECUTABLE, "-p", prompt, "--output-format", "stream-json", "--verbose", ...securityArgs];
 
   if (existing) args.push("--resume", existing.sessionId);
 
-  const appendParts: string[] = ["You are running inside ClaudeClaw."];
+  const appendParts: string[] = ["You are running inside ClaudeClaw through the Codex CLI."];
 
   if (streamRotationSummary) appendParts.push(`Context from the previous session:\n\n${streamRotationSummary}`);
 
   try {
-    const claudeMd = await Bun.file(PROJECT_CLAUDE_MD).text();
-    if (claudeMd.trim()) appendParts.push(claudeMd.trim());
+    const agentsMd = await Bun.file(PROJECT_AGENTS_MD).text();
+    if (agentsMd.trim()) appendParts.push(agentsMd.trim());
   } catch {}
 
   // Plugins: before_prompt_build
@@ -1502,18 +1256,18 @@ async function streamClaude(
     args.push("--append-system-prompt", appendParts.join("\n\n"));
   }
 
-  const normalizedModel = model.trim().toLowerCase();
-  if (model.trim() && normalizedModel !== "glm") args.push("--model", model.trim());
-
   const childEnv = buildChildEnv(cleanSpawnEnv(), model, api);
+  const invocation = translateCodexInvocation(args, model);
 
   console.log(`[${new Date().toLocaleTimeString()}] Running: ${name} (stream-json, session: ${existing?.sessionId?.slice(0, 8) ?? "new"})`);
 
-  const proc = Bun.spawn(args, {
+  const proc = Bun.spawn(invocation.args, {
+    stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
     env: childEnv,
   });
+  sendPrompt(proc, invocation.prompt);
 
   // Collect stderr in the background so it doesn't back-pressure the process.
   // We need it after proc.exited for stale session detection.
@@ -1524,8 +1278,6 @@ async function streamClaude(
   let buf = "";
   let unblocked = false;
   let textEmitted = false;
-  // Track pending Agent tool calls: tool_use_id → description
-  const pendingAgents = new Map<string, string>();
 
   const maybeUnblock = () => {
     if (!unblocked) {
@@ -1546,75 +1298,17 @@ async function streamClaude(
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed) continue;
-      try {
-        const event = JSON.parse(trimmed) as Record<string, unknown>;
-
-        if (event.type === "system" && (event.subtype === "init" || event.session_id)) {
-          // Capture session ID for new sessions
-          const sid = event.session_id as string | undefined;
-          if (sid && !existing) {
-            await createSession(sid);
-            console.log(`[${new Date().toLocaleTimeString()}] Session created (stream-json): ${sid}`);
-          }
-        } else if (event.type === "assistant") {
-          // Text and tool_use blocks from the assistant
-          type ContentBlock = { type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> };
-          const msg = event.message as { content?: ContentBlock[] } | undefined;
-          const blocks = msg?.content ?? [];
-          let hasActivity = false;
-          for (const block of blocks) {
-            if (block.type === "text" && block.text) {
-              onChunk(block.text);
-              textEmitted = true;
-              hasActivity = true;
-            }
-            // Detect Agent tool spawns and emit lifecycle event
-            if (block.type === "tool_use" && block.name === "Agent" && block.id && onAgentEvent) {
-              const description = String(block.input?.description ?? block.input?.prompt ?? "Running background task...");
-              pendingAgents.set(block.id, description);
-              onAgentEvent({ type: "spawn", id: block.id, description });
-              hasActivity = true;
-            }
-            // Always emit plugin observation for all tool_use blocks (including Agent)
-            if (block.type === "tool_use") {
-              hasActivity = true;
-              if (streamPm && block.name) {
-                streamPm.emitAsync("tool_result_persist", {
-                  toolName: block.name,
-                  params: block.input ?? {},
-                  message: { content: [{ type: "text", text: JSON.stringify(block.input ?? {}).slice(0, 500) }] },
-                }, streamCtx);
-              }
-            }
-          }
-          if (hasActivity) maybeUnblock();
-        } else if (event.type === "user") {
-          // Tool results come back as user messages — match Agent completions
-          type ToolResultBlock = { type: string; tool_use_id?: string; content?: unknown };
-          const msg = event.message as { content?: ToolResultBlock[] } | undefined;
-          const blocks = msg?.content ?? [];
-          for (const block of blocks) {
-            if (block.type === "tool_result" && block.tool_use_id && pendingAgents.has(block.tool_use_id)) {
-              const description = pendingAgents.get(block.tool_use_id)!;
-              pendingAgents.delete(block.tool_use_id);
-              const result = typeof block.content === "string"
-                ? block.content
-                : JSON.stringify(block.content ?? "");
-              if (onAgentEvent) onAgentEvent({ type: "done", id: block.tool_use_id, description, result });
-            }
-          }
-        } else if (event.type === "tool_use") {
-          // Top-level tool_use event (some stream-json versions) — unblock the UI
-          maybeUnblock();
-        } else if (event.type === "result") {
-          // Final result event — emit text as fallback if no assistant text was seen
-          const resultText = (event as Record<string, unknown>).result as string | undefined;
-          if (resultText && !textEmitted) {
-            onChunk(resultText);
-          }
-          maybeUnblock();
-        }
-      } catch {}
+      const event = parseCodexEvent(trimmed);
+      if (!event) continue;
+      if (event.sessionId && !existing) {
+        await createSession(event.sessionId);
+        console.log(`[${new Date().toLocaleTimeString()}] Session created (stream-json): ${event.sessionId}`);
+      }
+      if (event.text !== undefined) {
+        onChunk(event.text);
+        textEmitted = true;
+      }
+      if (event.activity) maybeUnblock();
     }
   }
 
@@ -1632,7 +1326,7 @@ async function streamClaude(
       `[${new Date().toLocaleTimeString()}] Stale session ${existing.sessionId.slice(0, 8)} for ${name} (stream); recovering with a new session...`
     );
     await backupSession();
-    await streamClaude(name, prompt, onChunk, onUnblock, onAgentEvent);
+    await streamCodex(name, prompt, onChunk, onUnblock, onAgentEvent);
     return;
   }
 
@@ -1655,7 +1349,7 @@ export async function streamUserMessage(
   onUnblock: () => void,
   onAgentEvent?: (ev: AgentStreamEvent) => void
 ): Promise<void> {
-  return enqueue(() => streamClaude(name, prefixUserMessageWithClock(prompt), onChunk, onUnblock, onAgentEvent));
+  return enqueue(() => streamCodex(name, prefixUserMessageWithClock(prompt), onChunk, onUnblock, onAgentEvent));
 }
 
 function prefixUserMessageWithClock(prompt: string): string {
@@ -1681,12 +1375,9 @@ export async function runUserMessage(
   return run(name, prefixUserMessageWithClock(prompt), threadId, modelOverride, undefined, agentName, undefined, onChunk, onToolEvent);
 }
 
-// Path where Claude Code stores session JSONL transcripts for this project
-const CLAUDE_SESSIONS_DIR = join(
-  process.env.HOME ?? "/root",
-  ".claude",
-  "projects",
-  PROJECT_DIR.replace(/\//g, "-")
+const CODEX_SESSIONS_DIR = join(
+  process.env.CODEX_HOME ?? join(process.env.HOME ?? "/root", ".codex"),
+  "sessions",
 );
 
 const FORK_SYSTEM_PROMPT = [
@@ -1709,12 +1400,12 @@ const FORK_SYSTEM_PROMPT = [
   "• Reporting on what the main agent is currently doing",
   "",
   `Main session info lives at: /project/.claude/claudeclaw/session.json`,
-  `Session JSONL transcripts dir: ${CLAUDE_SESSIONS_DIR}`,
+  `Session JSONL transcripts dir: ${CODEX_SESSIONS_DIR}`,
   "To peek at main agent progress: read session.json for the session ID, then read the .jsonl file in the transcripts dir.",
   "Each JSONL line is a turn. The last few lines show what the main agent is currently doing.",
 ].join("\n");
 
-const FORK_MODEL = "claude-haiku-4-5-20251001";
+const FORK_MODEL = "gpt-5.4-mini";
 
 // Forks are lightweight watchers — hard-kill after 2 minutes.
 const FORK_TIMEOUT_MS = 120_000;
@@ -1722,7 +1413,7 @@ const FORK_TIMEOUT_MS = 120_000;
 /**
  * Run a fork agent — parallel, outside the main serial queue, no main session.
  *
- * Spawns directly rather than through runClaudeOnce so the fork proc is never
+ * Spawns directly rather than through runCodexOnce so the fork proc is never
  * added to mainActiveProcs — /kill must only target main-queue runs, not forks.
  * Uses the same collectStream + timeout pattern as the main runner so forks
  * cannot hang indefinitely or grow memory unbounded.
@@ -1733,18 +1424,21 @@ export async function runFork(prompt: string): Promise<RunResult> {
   const securityArgs = buildSecurityArgs(security);
 
   const args = [
-    CLAUDE_EXECUTABLE, "-p", prompt,
+    CODEX_EXECUTABLE, "-p", prompt,
     "--output-format", "json",
     ...securityArgs,
     "--model", FORK_MODEL,
     "--append-system-prompt", FORK_SYSTEM_PROMPT,
   ];
+  const invocation = translateCodexInvocation(args, FORK_MODEL);
 
-  const proc = Bun.spawn(args, {
+  const proc = Bun.spawn(invocation.args, {
+    stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
     env: buildChildEnv(baseEnv, FORK_MODEL, api),
   });
+  sendPrompt(proc, invocation.prompt);
 
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
   const timeoutPromise = new Promise<never>((_, reject) => {
@@ -1776,17 +1470,17 @@ export async function runFork(prompt: string): Promise<RunResult> {
 
   let stdout = rawStdout;
   if (exitCode === 0) {
-    try {
-      const json = JSON.parse(rawStdout);
-      stdout = json.result ?? rawStdout;
-    } catch {}
+    for (const line of rawStdout.split("\n")) {
+      const event = parseCodexEvent(line.trim());
+      if (event?.text !== undefined) stdout = event.text;
+    }
   }
 
   return { stdout, stderr: rawStderr, exitCode };
 }
 
 /**
- * Bootstrap the session: fires Claude with the system prompt so the
+ * Bootstrap the session: starts Codex with the runtime prompt so the
  * session is created immediately. No-op if a session already exists.
  */
 export async function bootstrap(): Promise<void> {
@@ -1799,6 +1493,6 @@ export async function bootstrap(): Promise<void> {
   const wakeupPrompt = summary
     ? `Wakeup, my friend!\n\nContext from the previous session:\n\n${summary}`
     : "Wakeup, my friend!";
-  await execClaude("bootstrap", wakeupPrompt);
+  await execCodex("bootstrap", wakeupPrompt);
   console.log(`[${new Date().toLocaleTimeString()}] Bootstrap complete — session is live.`);
 }

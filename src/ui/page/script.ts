@@ -1348,7 +1348,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       var cls = "chat-msg " + (msg.role === "user" ? "chat-msg-user" : "chat-msg-assistant");
       if (msg.streaming) cls += " chat-msg-streaming";
       msgEl.className = cls;
-      roleEl.textContent = msg.role === "user" ? "You" : "Claude";
+      roleEl.textContent = msg.role === "user" ? "You" : "Codex";
       textEl.textContent = msg.text || "";
 
       var metaEl = msgEl.querySelector(".chat-msg-elapsed, .chat-msg-background");
@@ -1471,7 +1471,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
                 chatHistory[assistantIdx].text += ev.text;
                 renderChatHistory();
               } else if (ev.type === "unblock") {
-                // Claude has acknowledged — unblock the input so user can send more messages
+                // Codex has acknowledged — unblock the input so user can send more messages
                 // while the background task continues running
                 setChatBusy(false);
                 chatHistory[assistantIdx].background = true;

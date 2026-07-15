@@ -1,4 +1,4 @@
-import { runUserMessage, ensureProjectClaudeMd } from "../runner";
+import { runUserMessage, ensureProjectAgentsMd } from "../runner";
 import { getSession } from "../sessions";
 import { loadSettings, initConfig } from "../config";
 
@@ -14,7 +14,7 @@ export async function send(args: string[]) {
 
   await initConfig();
   await loadSettings();
-  await ensureProjectClaudeMd();
+  await ensureProjectAgentsMd();
 
   const session = await getSession();
   if (!session) {

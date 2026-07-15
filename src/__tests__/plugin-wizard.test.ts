@@ -96,34 +96,13 @@ describe("marketplace-source step", () => {
   });
 });
 
-// --- wizard flow: install scope prompt ---
-
-describe("install-scope step", () => {
-  it("asks for scope after providing plugin name", async () => {
-    await handleWizardInput(ctx, "/plugin");
-    await handleWizardInput(ctx, "4");
-    const reply = await handleWizardInput(ctx, "my-plugin");
-    expect(reply).toContain("user");
-    expect(reply).toContain("project");
-  });
-
-  it("rejects invalid scope choice and re-prompts", async () => {
-    await handleWizardInput(ctx, "/plugin");
-    await handleWizardInput(ctx, "4");
-    await handleWizardInput(ctx, "my-plugin");
-    const reply = await handleWizardInput(ctx, "3");
-    expect(reply).toMatch(/1.*user|2.*project/i);
-  });
-});
-
 // --- install-confirm: no manifest path (readPluginManifest returns null) ---
 
 describe("install-confirm step", () => {
   it("shows confirmation prompt with plugin name", async () => {
     await handleWizardInput(ctx, "/plugin");
     await handleWizardInput(ctx, "4");
-    await handleWizardInput(ctx, "test-plugin");
-    const reply = await handleWizardInput(ctx, "1"); // scope: user
+    const reply = await handleWizardInput(ctx, "test-plugin");
     expect(reply).toContain("test-plugin");
     expect(reply).toMatch(/yes/i);
   });
@@ -132,7 +111,6 @@ describe("install-confirm step", () => {
     await handleWizardInput(ctx, "/plugin");
     await handleWizardInput(ctx, "4");
     await handleWizardInput(ctx, "test-plugin");
-    await handleWizardInput(ctx, "1");
     const reply = await handleWizardInput(ctx, "nope");
     expect(reply).toMatch(/yes.*install|cancel/i);
   });

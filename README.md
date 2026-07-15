@@ -24,9 +24,11 @@
   </a>
 </p>
 
-<p align="center"><b>A lightweight, open-source OpenClaw version built into your Claude Code.</b></p>
+<p align="center"><b>A lightweight, open-source personal automation daemon powered by Codex.</b></p>
 
-ClaudeClaw turns your Claude Code into a personal assistant that never sleeps. It runs as a background daemon, executing tasks on a schedule, responding to messages on Telegram, Discord, and Slack, transcribing voice commands, and integrating with any service you need.
+This branch adapts ClaudeClaw to the Codex CLI. It runs Codex tasks on a schedule, responds on Telegram, Discord, and Slack, transcribes voice commands, and keeps resumable per-channel sessions.
+
+The port stays intentionally narrow: `codex exec --json` replaces the Claude subprocess protocol, prompts are sent over stdin, Codex rollouts back the session viewer, `AGENTS.md` provides durable instructions, and Codex's native sandbox modes enforce access.
 
 > Note: Please don't use ClaudeClaw for hacking any bank system or doing any illegal activities. Thank you.
 
@@ -34,41 +36,49 @@ ClaudeClaw turns your Claude Code into a personal assistant that never sleeps. I
 
 | Category | ClaudeClaw | OpenClaw |
 | --- | --- | --- |
-| Anthropic Will Come After You | No | Yes |
-| API Overhead | Directly uses your Claude Code subscription | Nightmare |
+| Runtime | Codex CLI | Separate agent stack |
+| API Overhead | Uses your existing Codex login or a per-run API key | Separate service setup |
 | Setup & Installation | ~5 minutes | Nightmare |
-| Deployment | Install Claude Code on any device or VPS and run | Nightmare |
+| Deployment | Install Codex CLI and Bun on any device or VPS and run | Nightmare |
 | Isolation Model | Folder-based and isolated as needed | Global by default (security nightmare) |
 | Reliability | Simple reliable system for agents | Bugs nightmare |
 | Feature Scope | Lightweight features you actually use | 600k+ LOC nightmare |
-| Security | Average Claude Code usage | Nightmare |
+| Security | Codex read-only/workspace-write/full-access sandboxes | Nightmare |
 | Cost Efficiency | Efficient usage | Nightmare |
-| Memory | Uses Claude internal memory system + `CLAUDE.md` | Nightmare |
+| Memory | Resumable Codex tasks + `AGENTS.md` | Nightmare |
 
 ## Getting Started in 5 Minutes
 
-```bash
-claude plugin marketplace add moazbuilds/claudeclaw
-claude plugin install claudeclaw
-```
-Then open a Claude Code session and run:
-```
-/claudeclaw:start
-```
-The setup wizard walks you through model, heartbeat, Telegram, Discord, Slack, and security, then your daemon is live with a web dashboard.
+Prerequisites: [Codex CLI](https://developers.openai.com/codex/cli/) authenticated with `codex login`, plus [Bun](https://bun.sh/).
 
-### Contributor Note: Plugin Version Metadata
+Install this checkout as a local Codex marketplace and plugin:
 
-If you change shipped plugin files under `src/`, `commands/`, `prompts/`, or `.claude-plugin/`, the plugin metadata version may also need to be bumped so Claude Code and marketplace consumers detect the update correctly.
-
-Helpers:
-
-```bash
-bun run bump:plugin-version
-bun run bump:marketplace-version
+```powershell
+cd <path-to-claudeclaw-codex>
+bun install
+codex plugin marketplace add .
+codex plugin add claudeclaw-codex@claudeclaw-codex
 ```
 
-Docs-only and other non-shipped changes do not require these bumps.
+Open a new Codex task in the project you want ClaudeClaw to manage. Type `/skills`, choose `claudeclaw-codex:start`, and send it. You can also invoke it directly:
+
+```text
+$claudeclaw-codex:start
+```
+
+Codex plugins expose workflows through `/skills`; arbitrary plugin commands such as `/claudeclaw:start` are not a supported Codex command type. The available namespaced skills are `start`, `stop`, `status`, `clear`, `config`, `jobs`, `logs`, `telegram`, `discord`, and `help`.
+
+Configuration is stored in `.claude/claudeclaw/settings.json` for compatibility with existing deployments. Set channel tokens and allowlists there, then restart the daemon. The web dashboard binds to localhost by default and prints its bearer-token URL on startup.
+
+### Running multiple instances
+
+Run each instance from its own project directory; its PID, settings, sessions, jobs, and logs stay under that project's `.claude/claudeclaw/` directory. Web dashboards automatically try the next available port when their preferred port is occupied.
+
+Telegram permits only one `getUpdates` receiver per bot token. ClaudeClaw enforces that rule across local projects with a global polling lease: the first instance receives messages, while later instances sharing that token remain send-only and print the owning PID/project. Give every receiving instance a separate bot token, or set `telegram.receiveEnabled` to `false` on intentionally send-only instances. Bot tokens are hashed and never stored in lease filenames.
+
+### Codex plugin metadata
+
+`.codex-plugin/plugin.json` exposes the bundled skills when this checkout is packaged as a Codex plugin. The daemon itself remains a small Bun CLI and does not require plugin installation.
 
 ## Upgrading
 
@@ -131,7 +141,7 @@ Text attachments sent to the Discord bot are now truncated at **2,048 bytes** (p
 - **Time Awareness:** Message time prefixes help the agent understand delays and daily patterns.
 
 ### Multi-Session Threads (Discord)
-- **Independent Thread Sessions:** Each Discord thread gets its own Claude CLI session, fully isolated from the main channel.
+- **Independent Thread Sessions:** Each Discord thread gets its own Codex session, fully isolated from the main channel.
 - **Parallel Processing:** Thread conversations run concurrently — messages in different threads don't block each other.
 - **Auto-Create:** First message in a new thread automatically bootstraps a fresh session. No setup needed.
 - **Session Cleanup:** Thread sessions are automatically cleaned up when threads are deleted or archived.
@@ -140,7 +150,7 @@ Text attachments sent to the Discord bot are now truncated at **2,048 bytes** (p
 See [docs/MULTI_SESSION.md](docs/MULTI_SESSION.md) for technical details.
 
 ### Reliability and Control
-- **GLM Fallback:** Automatically continue with GLM models if your primary limit is reached.
+- **Fallback Model:** Optionally continue with a separately configured Codex model or API key if the primary run is rate-limited.
 - **Web Dashboard:** Manage jobs, monitor runs, and inspect logs in real time.
 - **Security Levels:** Four access levels from read-only to full system access.
 - **Model Selection:** Switch models based on your workload.
@@ -148,41 +158,15 @@ See [docs/MULTI_SESSION.md](docs/MULTI_SESSION.md) for technical details.
 ## FAQ
 
 <details open>
-  <summary><strong>Can ClaudeClaw do &lt;something&gt;?</strong></summary>
+  <summary><strong>Can ClaudeClaw for Codex do &lt;something&gt;?</strong></summary>
   <p>
-    If Claude Code can do it, ClaudeClaw can do it too. ClaudeClaw adds cron jobs,
+    If Codex CLI can do it, this daemon can usually run it. ClaudeClaw adds cron jobs,
     heartbeats, and Telegram/Discord/Slack bridges on top. You can also give your ClaudeClaw new
     skills and teach it custom workflows.
   </p>
 </details>
 
-<details open>
-  <summary><strong>Is this project breaking Anthropic ToS?</strong></summary>
-  <p>
-    No. ClaudeClaw is local usage inside the Claude Code ecosystem. It wraps Claude Code
-    directly and does not require third-party OAuth outside that flow.
-    If you build your own scripts to do the same thing, it would be the same.
-  </p>
-</details>
-
-<details open>
-  <summary><strong>Will Anthropic sue you for building ClaudeClaw?</strong></summary>
-  <p>
-    I hope not.
-  </p>
-</details>
-
-<details open>
-  <summary><strong>Are you ready to change this project name?</strong></summary>
-  <p>
-    If it bothers Anthropic, I might rename it to OpenClawd. Not sure yet.
-  </p>
-</details>
-
 ## Screenshots
-
-### Claude Code Folder-Based Status Bar
-![Claude Code folder-based status bar](images/bar.png)
 
 ### Cool UI to Manage and Check Your ClaudeClaw
 ![Cool UI to manage and check your ClaudeClaw](images/dashboard.png)

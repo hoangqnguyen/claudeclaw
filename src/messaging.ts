@@ -1,7 +1,7 @@
 /**
- * Extract a user-facing error detail from a Claude CLI run result.
+ * Extract a user-facing error detail from a Codex CLI run result.
  *
- * Claude CLI sometimes returns human-readable auth/quota failures in JSON
+ * Codex CLI sometimes returns human-readable auth/quota failures in JSON
  * stdout instead of stderr. Prefer stderr when present, otherwise parse the
  * JSON stdout payload and fall back to raw stdout text.
  */

@@ -1,0 +1,33 @@
+{
+  "name": "claudeclaw-codex",
+  "version": "1.0.43+codex.20260715001604",
+  "description": "Cron-like daemon that runs Codex tasks on schedules and messaging channels",
+  "author": {
+    "name": "moazbuilds"
+  },
+  "repository": "https://github.com/moazbuilds/claudeclaw",
+  "license": "MIT",
+  "keywords": [
+    "codex",
+    "cron",
+    "heartbeat",
+    "daemon"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "ClaudeClaw for Codex",
+    "shortDescription": "Run scheduled and remote Codex tasks.",
+    "longDescription": "A lean Codex adaptation of ClaudeClaw for scheduled tasks, messaging channels, and persistent sessions.",
+    "developerName": "moazbuilds",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Use $claudeclaw-codex:start to start ClaudeClaw.",
+      "Use $claudeclaw-codex:status to check ClaudeClaw.",
+      "Use $claudeclaw-codex:config to configure ClaudeClaw."
+    ]
+  }
+}
