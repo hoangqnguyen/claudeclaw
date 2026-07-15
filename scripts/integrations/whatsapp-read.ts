@@ -69,27 +69,64 @@ for (const raw of targets) {
 }
 if (!webSocketUrl) throw new Error("No approved WhatsApp Web CDP target found; start the dedicated profile first");
 
-const expression = "(() => {"
-  + "const allowed=" + JSON.stringify(chats) + ";"
-  + "const normalize=v=>String(v||'').replace(/\\\\s+/g,' ').trim().toLocaleLowerCase();"
-  + "const wanted=new Map(allowed.map(v=>[normalize(v),v]));"
-  + "const pack={id:'chat-list-v1',row:'[role=\"listitem\"]',name:'span[title]',preview:'[data-testid=\"last-msg-container\"] span',timestamp:'[data-testid=\"msg-meta\"] span'};"
-  + "const rows=Array.from(document.querySelectorAll(pack.row));"
-  + "const matches=new Map();"
-  + "for(const row of rows){const key=normalize(row.querySelector(pack.name)?.textContent);if(!wanted.has(key))continue;const list=matches.get(key)||[];list.push(row);matches.set(key,list);}"
-  + "for(const [key,list] of matches){if(list.length!==1)return {error:'duplicate chat row',chat:wanted.get(key),targetUrl:String(location.href)};}"
-  + "const previews=[];"
-  + "for(const [key,chat] of wanted){const row=matches.get(key)?.[0];if(!row)continue;const preview=String(row.querySelector(pack.preview)?.textContent||'').replace(/\\\\s+/g,' ').trim().slice(0,500);const timestamp=String(row.querySelector(pack.timestamp)?.textContent||'').replace(/\\\\s+/g,' ').trim().slice(0,80);previews.push({chat,preview,timestamp});if(previews.length>=" + maxItems + ")break;}"
-  + "return {pack:pack.id,previews,targetUrl:String(location.href)};"
-  + "})()";
-
+const expression = `(async () => {
+  const allowed = ${JSON.stringify(chats)};
+  const normalize = value => String(value || "").replace(/\\s+/g, " ").trim().toLocaleLowerCase();
+  const wanted = new Map(allowed.map(value => [normalize(value), value]));
+  const container = document.querySelector("#pane-side");
+  if (!container) return { error: "unsupported WhatsApp DOM", targetUrl: String(location.href) };
+  const found = new Map();
+  const scan = () => {
+    const rows = Array.from(document.querySelectorAll('#pane-side [role="row"]'));
+    const matches = new Map();
+    for (const row of rows) {
+      const nameNode = row.querySelector('[data-testid="cell-frame-title"] span[title]');
+      const key = normalize(nameNode && nameNode.getAttribute("title"));
+      if (!wanted.has(key)) continue;
+      const list = matches.get(key) || [];
+      list.push(row);
+      matches.set(key, list);
+    }
+    for (const [key, rowsForChat] of matches) {
+      if (rowsForChat.length !== 1) return { error: "duplicate chat row", chat: wanted.get(key), targetUrl: String(location.href) };
+      if (found.has(key)) continue;
+      const row = rowsForChat[0];
+      const previewParts = Array.from(row.querySelectorAll('[data-testid="cell-frame-secondary"] span'))
+        .map(node => String(node.innerText || "").replace(/\\s+/g, " ").trim()).filter(Boolean);
+      const preview = String(previewParts[previewParts.length - 1] || "").slice(0, 500);
+      const timestamp = String(row.querySelector('[data-testid="cell-frame-primary-detail"]')?.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 80);
+      found.set(key, { chat: wanted.get(key), preview, timestamp });
+    }
+    return null;
+  };
+  const originalScrollTop = container.scrollTop;
+  const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+  const step = Math.max(180, Math.floor(container.clientHeight * 0.75));
+  const positions = [];
+  for (let position = 0; position < maxScroll && positions.length < 40; position += step) positions.push(position);
+  if (!positions.includes(maxScroll)) positions.push(maxScroll);
+  try {
+    for (const position of positions) {
+      container.scrollTop = position;
+      await new Promise(resolve => setTimeout(resolve, 60));
+      const error = scan();
+      if (error) return error;
+      if (found.size >= Math.min(wanted.size, ${maxItems})) break;
+    }
+  } finally {
+    container.scrollTop = originalScrollTop;
+    await new Promise(resolve => setTimeout(resolve, 60));
+  }
+  const previews = Array.from(wanted.keys()).map(key => found.get(key)).filter(Boolean).slice(0, ${maxItems});
+  return { pack: "chat-list-v2", previews, targetUrl: String(location.href) };
+})()`;
 const result = await new Promise<unknown>((resolve, reject) => {
   const socket = new WebSocket(webSocketUrl);
   const timer = setTimeout(() => { socket.close(); reject(new Error("WhatsApp CDP timed out")); }, 10_000);
   socket.addEventListener("open", () => socket.send(JSON.stringify({
     id: 1,
     method: "Runtime.evaluate",
-    params: { expression, returnByValue: true, awaitPromise: false },
+    params: { expression, returnByValue: true, awaitPromise: true },
   })));
   socket.addEventListener("message", (event) => {
     let message: Record<string, unknown>;
@@ -118,7 +155,7 @@ if (!result || typeof result !== "object" || Array.isArray(result)) throw new Er
 const record = result as Record<string, unknown>;
 if (typeof record.targetUrl !== "string") throw new Error("WhatsApp did not report the evaluated target URL");
 validateTarget(record.targetUrl);
-if (record.pack !== "chat-list-v1" || !Array.isArray(record.previews) || record.previews.length > maxItems) {
+if (record.pack !== "chat-list-v2" || !Array.isArray(record.previews) || record.previews.length > maxItems) {
   throw new Error("WhatsApp returned an unsupported preview result");
 }
 const allowed = new Set(chats);
@@ -133,4 +170,4 @@ const previews = record.previews.map((entry) => {
   seen.add(preview.chat);
   return { chat: preview.chat, preview: preview.preview, timestamp: preview.timestamp };
 });
-console.log(JSON.stringify({ source: "whatsapp", pack: "chat-list-v1", previews }));
+console.log(JSON.stringify({ source: "whatsapp", pack: "chat-list-v2", previews }));

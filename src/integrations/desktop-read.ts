@@ -143,6 +143,13 @@ export function validateCdpVersionInfo(raw: unknown): { browser: string; protoco
 /** Fixed, versioned DOM profiles. There is deliberately no caller-provided selector or JavaScript. */
 export const ZALO_SELECTOR_PACKS = [
   {
+    id: "conversation-list-v2",
+    row: ".conv-item",
+    name: ".conv-item-title__name",
+    preview: ".z-conv-message__preview-message",
+    timestamp: ".preview-time",
+  },
+  {
     id: "conversation-list-v1",
     row: ".conv-item",
     name: ".conv-item-title__name",
@@ -195,37 +202,67 @@ export function validateZaloPreviewResult(raw: unknown, allowedContacts: string[
 export function buildZaloPreviewExpression(contacts: string[], maxItems: number): string {
   const allowed = JSON.stringify(contacts);
   const packs = JSON.stringify(ZALO_SELECTOR_PACKS);
-  return `(() => {
+  return `(async () => {
     const allowed = ${allowed};
     const packs = ${packs};
     const normalize = value => String(value || "").replace(/\\s+/g, " ").trim().toLocaleLowerCase();
     const wanted = new Map(allowed.map(value => [normalize(value), value]));
-    for (const pack of packs) {
-      const rows = Array.from(document.querySelectorAll(pack.row));
-      if (rows.length === 0) continue;
-      const matches = new Map();
-      for (const row of rows) {
-        const nameNode = row.querySelector(pack.name);
-        const key = normalize(nameNode && nameNode.textContent);
-        if (!wanted.has(key)) continue;
-        const list = matches.get(key) || [];
-        list.push(row);
-        matches.set(key, list);
+    const found = new Map();
+    let selectedPack = "";
+    const scan = () => {
+      for (const pack of packs) {
+        const rows = Array.from(document.querySelectorAll(pack.row));
+        if (rows.length === 0 || !rows.some(row => row.querySelector(pack.preview))) continue;
+        selectedPack ||= pack.id;
+        const matches = new Map();
+        for (const row of rows) {
+          const nameNode = row.querySelector(pack.name);
+          const key = normalize(nameNode && nameNode.textContent);
+          if (!wanted.has(key)) continue;
+          const list = matches.get(key) || [];
+          list.push(row);
+          matches.set(key, list);
+        }
+        for (const [key, rowsForContact] of matches) {
+          if (rowsForContact.length !== 1) return { error: "duplicate conversation row", contact: wanted.get(key), pack: pack.id, targetUrl: String(location.href) };
+          if (found.has(key)) continue;
+          const row = rowsForContact[0];
+          const preview = String(row.querySelector(pack.preview)?.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 500);
+          const timestamp = String(row.querySelector(pack.timestamp)?.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 80);
+          found.set(key, { contact: wanted.get(key), preview, timestamp });
+        }
+        return null;
       }
-      for (const [key, rowsForContact] of matches) {
-        if (rowsForContact.length !== 1) return { error: "duplicate conversation row", contact: wanted.get(key), pack: pack.id, targetUrl: String(location.href) };
+      return null;
+    };
+    const scrollCandidates = Array.from(document.querySelectorAll("*"))
+      .filter(element => element.scrollHeight > element.clientHeight + 20 && element.clientHeight > 150 && element.querySelector(packs[0].row))
+      .sort((a, b) => a.clientHeight - b.clientHeight);
+    const scrollContainer = scrollCandidates[0] || null;
+    const originalScrollTop = scrollContainer ? scrollContainer.scrollTop : 0;
+    const maxScroll = scrollContainer ? Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight) : 0;
+    const step = scrollContainer ? Math.max(180, Math.floor(scrollContainer.clientHeight * 0.75)) : 1;
+    const positions = [];
+    for (let position = 0; position < maxScroll && positions.length < 40; position += step) positions.push(position);
+    if (!positions.includes(maxScroll)) positions.push(maxScroll);
+    try {
+      for (const position of positions) {
+        if (scrollContainer) {
+          scrollContainer.scrollTop = position;
+          await new Promise(resolve => setTimeout(resolve, 60));
+        }
+        const error = scan();
+        if (error) return error;
+        if (found.size >= Math.min(wanted.size, ${maxItems})) break;
       }
-      const previews = [];
-      for (const [key, displayName] of wanted) {
-        const row = matches.get(key)?.[0];
-        if (!row) continue;
-        const preview = String(row.querySelector(pack.preview)?.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 500);
-        const timestamp = String(row.querySelector(pack.timestamp)?.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 80);
-        previews.push({ contact: displayName, preview, timestamp });
-        if (previews.length >= ${maxItems}) break;
+    } finally {
+      if (scrollContainer) {
+        scrollContainer.scrollTop = originalScrollTop;
+        await new Promise(resolve => setTimeout(resolve, 60));
       }
-      return { pack: pack.id, previews, targetUrl: String(location.href) };
     }
-    return { error: "unsupported Zalo DOM", targetUrl: String(location.href) };
+    if (!selectedPack) return { error: "unsupported Zalo DOM", targetUrl: String(location.href) };
+    const previews = Array.from(wanted.keys()).map(key => found.get(key)).filter(Boolean).slice(0, ${maxItems});
+    return { pack: selectedPack, previews, targetUrl: String(location.href) };
   })()`;
 }

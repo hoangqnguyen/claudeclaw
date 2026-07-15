@@ -59,7 +59,7 @@ const result = await new Promise<unknown>((resolve, reject) => {
   socket.addEventListener("open", () => socket.send(JSON.stringify({
     id: 1,
     method: "Runtime.evaluate",
-    params: { expression, returnByValue: true, awaitPromise: false },
+    params: { expression, returnByValue: true, awaitPromise: true },
   })));
   socket.addEventListener("message", (event) => {
     let message: Record<string, any>;

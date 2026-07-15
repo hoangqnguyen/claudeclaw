@@ -99,8 +99,20 @@ describe("desktop read adapter policy", () => {
     const contact = "A '; throw new Error('x') //";
     const expression = buildZaloPreviewExpression([contact], 2);
     expect(expression).toContain(".conv-item-title__name");
+    expect(expression).toContain(".z-conv-message__preview-message");
+    expect(expression).toContain("scrollContainer.scrollTop = originalScrollTop");
+    expect(expression).toContain("setTimeout(resolve, 60)");
     expect(expression).not.toContain("document.body");
     expect(expression).toContain(JSON.stringify(contact));
+  });
+
+  it("uses current WhatsApp row selectors and restores the virtualized list", async () => {
+    const script = await Bun.file(join(import.meta.dir, "..", "..", "scripts", "integrations", "whatsapp-read.ts")).text();
+    expect(script).toContain('#pane-side [role="row"]');
+    expect(script).toContain('data-testid="cell-frame-secondary"');
+    expect(script).toContain("container.scrollTop = originalScrollTop");
+    expect(script).toContain("awaitPromise: true");
+    expect(script).not.toContain("document.body");
   });
 
   it("exposes only policy-bound reads and keeps discovery operator-only", async () => {
