@@ -2,7 +2,8 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { existsSync } from "node:fs";
 import { getAgentsDir } from "../../config";
-import { findSessionJsonlPath, listCodexSessionFiles } from "../../sessionFiles";
+import { findSessionJsonlPath } from "../../sessionFiles";
+import { RUNTIME_DIR } from "../../runtime-paths";
 
 export interface SessionInfo {
   id: string;
@@ -77,12 +78,13 @@ async function peekMessages(sessionId: string): Promise<{ first: string; last: s
   return { first, last };
 }
 
-export async function listSessions(): Promise<SessionInfo[]> {
-  const cwd = process.cwd();
-  const sessionFile = join(cwd, ".claude", "claudeclaw", "session.json");
-  const sessionsFile = join(cwd, ".claude", "claudeclaw", "sessions.json");
+type TrackedSession = Omit<SessionInfo, "firstMessage" | "lastMessage">;
 
-  const sessions: SessionInfo[] = [];
+async function readTrackedSessions(runtimeDir = RUNTIME_DIR): Promise<TrackedSession[]> {
+  const sessionFile = join(runtimeDir, "session.json");
+  const sessionsFile = join(runtimeDir, "sessions.json");
+
+  const sessions: TrackedSession[] = [];
   const knownIds = new Set<string>();
 
   // Global web session
@@ -90,7 +92,6 @@ export async function listSessions(): Promise<SessionInfo[]> {
     if (existsSync(sessionFile)) {
       const data = JSON.parse(await readFile(sessionFile, "utf-8"));
       if (UUID_RE.test(data.sessionId)) {
-        const { first, last } = await peekMessages(data.sessionId);
         sessions.push({
           id: data.sessionId,
           agent: "global",
@@ -98,8 +99,6 @@ export async function listSessions(): Promise<SessionInfo[]> {
           lastUsedAt: data.lastUsedAt || data.createdAt,
           createdAt: data.createdAt,
           turnCount: data.turnCount ?? 0,
-          firstMessage: first,
-          lastMessage: last,
         });
         knownIds.add(data.sessionId);
       }
@@ -108,7 +107,7 @@ export async function listSessions(): Promise<SessionInfo[]> {
 
   // Per-agent sessions — agents/<name>/session.json
   try {
-    const agentsDir = getAgentsDir();
+    const agentsDir = join(runtimeDir, "agents");
     const entries = await readdir(agentsDir, { withFileTypes: true });
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
@@ -117,7 +116,6 @@ export async function listSessions(): Promise<SessionInfo[]> {
       try {
         const data = JSON.parse(await readFile(agentSessionFile, "utf-8"));
         if (!UUID_RE.test(data.sessionId) || knownIds.has(data.sessionId)) continue;
-        const { first, last } = await peekMessages(data.sessionId);
         sessions.push({
           id: data.sessionId,
           agent: entry.name,
@@ -125,8 +123,6 @@ export async function listSessions(): Promise<SessionInfo[]> {
           lastUsedAt: data.lastUsedAt || data.createdAt,
           createdAt: data.createdAt,
           turnCount: data.turnCount ?? 0,
-          firstMessage: first,
-          lastMessage: last,
         });
         knownIds.add(data.sessionId);
       } catch {}
@@ -141,7 +137,6 @@ export async function listSessions(): Promise<SessionInfo[]> {
         const t = thread as any;
         if (!UUID_RE.test(t.sessionId) || knownIds.has(t.sessionId)) continue;
         if (!DISCORD_SNOWFLAKE_RE.test(threadId)) continue;
-        const { first, last } = await peekMessages(t.sessionId);
         sessions.push({
           id: t.sessionId,
           agent: "global",
@@ -149,32 +144,20 @@ export async function listSessions(): Promise<SessionInfo[]> {
           lastUsedAt: t.lastUsedAt || t.createdAt,
           createdAt: t.createdAt,
           turnCount: t.turnCount ?? 0,
-          firstMessage: first,
-          lastMessage: last,
         });
         knownIds.add(t.sessionId);
       }
     }
   } catch {}
 
-  // Orphan Codex rollouts not tracked by any daemon session file.
-  try {
-    for (const file of listCodexSessionFiles().filter((entry) => !knownIds.has(entry.id)).slice(0, 20)) {
-      const { first, last } = await peekMessages(file.id);
-      const timestamp = new Date(file.mtimeMs).toISOString();
-      sessions.push({
-        id: file.id,
-        agent: "unknown",
-        channel: "unknown",
-        lastUsedAt: timestamp,
-        createdAt: timestamp,
-        turnCount: 0,
-        firstMessage: first,
-        lastMessage: last,
-      });
-    }
-  } catch {}
+  return sessions;
+}
 
+export async function listSessions(runtimeDir = RUNTIME_DIR): Promise<SessionInfo[]> {
+  const sessions = await Promise.all((await readTrackedSessions(runtimeDir)).map(async (session) => {
+    const { first, last } = await peekMessages(session.id);
+    return { ...session, firstMessage: first, lastMessage: last };
+  }));
   sessions.sort((a, b) => new Date(b.lastUsedAt).getTime() - new Date(a.lastUsedAt).getTime());
   return sessions;
 }
@@ -188,9 +171,15 @@ export async function readSessionMessages(
   sessionId: string,
   limit = 10,
   offset = 0,
+  runtimeDir = RUNTIME_DIR,
 ): Promise<MessagesResult> {
   // Validate UUID shape before constructing file path (prevent path traversal).
   if (!UUID_RE.test(sessionId)) return { messages: [], total: 0 };
+
+  const tracked = await readTrackedSessions(runtimeDir);
+  if (!tracked.some((session) => session.id.toLowerCase() === sessionId.toLowerCase())) {
+    return { messages: [], total: 0 };
+  }
 
   const filePath = findSessionJsonlPath(sessionId);
   if (!filePath) return { messages: [], total: 0 };

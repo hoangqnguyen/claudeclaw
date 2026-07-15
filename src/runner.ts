@@ -29,10 +29,11 @@ import { selectModel } from "./model-router";
 import { recordResult, abortReason, clearSession, startSession } from "./watchdog";
 import { getPluginManager, type EventContext } from "./plugins";
 import { buildCodexArgs, buildCodexPrompt, parseCodexEvent } from "./codex-cli";
+import { LOGS_DIR, RUNTIME_DIR } from "./runtime-paths";
+import { deliverySuppressionSecurityArgs, isDeliverySuppressedForSecurity, isMigrationSafetyPending, requireAutomationProfile, resolveSuppressedDeliveryProfile } from "./delivery";
 
-const LOGS_DIR = join(process.cwd(), ".claude/claudeclaw/logs");
-const ACTIVE_RUNS_FILE = join(process.cwd(), ".claude/claudeclaw/active-runs");
-const PERMISSION_MODE_FILE = join(process.cwd(), ".claude/claudeclaw/permission-mode.json");
+const ACTIVE_RUNS_FILE = join(RUNTIME_DIR, "active-runs");
+const PERMISSION_MODE_FILE = join(RUNTIME_DIR, "permission-mode.json");
 // Resolve prompts relative to the claudeclaw installation, not the project dir
 const PROMPTS_DIR = join(import.meta.dir, "..", "prompts");
 const HEARTBEAT_PROMPT_FILE = join(PROMPTS_DIR, "heartbeat", "HEARTBEAT.md");
@@ -327,6 +328,12 @@ function translateCodexInvocation(baseArgs: string[], model: string): { args: st
   const sessionId = readArg(baseArgs, "--resume");
   const context = readArg(baseArgs, "--append-system-prompt");
   const reasoningEffort = readArg(baseArgs, "--reasoning-effort") as import("./config").ReasoningEffort | undefined;
+  const security = getSettings().security;
+  const suppressed = isDeliverySuppressedForSecurity(security);
+  const forcedProfile = resolveSuppressedDeliveryProfile(security.suppressedJobProfile, suppressed);
+  const profile = forcedProfile
+    ? requireAutomationProfile(undefined, security.allowedJobProfiles, forcedProfile)
+    : readArg(baseArgs, "--codex-profile");
   const securityArgs: string[] = [];
 
   for (let i = 0; i < baseArgs.length; i++) {
@@ -336,7 +343,7 @@ function translateCodexInvocation(baseArgs: string[], model: string): { args: st
   }
 
   return {
-    args: buildCodexArgs({ sessionId, model, securityArgs, reasoningEffort }),
+    args: buildCodexArgs({ sessionId, model, securityArgs, reasoningEffort, profile }),
     prompt: buildCodexPrompt(prompt, context ? [context] : []),
   };
 }
@@ -418,7 +425,7 @@ async function runCodexStream(
   timeoutMs: number = DEFAULT_SESSION_TIMEOUT_MS,
   cwd?: string,
   onChunk?: (text: string) => void,
-  onToolEvent?: (line: string) => void
+  onToolEvent?: (line: string) => void,
 ): Promise<{ rawStdout: string; stderr: string; exitCode: number; sessionId?: string }> {
   const invocation = translateCodexInvocation(baseArgs, model);
 
@@ -541,6 +548,9 @@ export function agentDirKey(rawName: string, threadId: string): string {
 // containment check. A lexical path.resolve() check is not sufficient because
 // a symlinked agents/<name> can point outside the repo and pass lexical checks.
 export async function ensureAgentDir(name: string): Promise<string> {
+  if (isMigrationSafetyPending(getSettings().security)) {
+    throw new Error("Agent directories cannot be created while migration validation is pending.");
+  }
   const agentsRoot = join(PROJECT_DIR, "agents");
   const dir = join(agentsRoot, name);
   // Lexical pre-check: reject obvious traversal before touching the filesystem
@@ -574,6 +584,13 @@ const DIR_SCOPE_PROMPT = [
 export async function ensureProjectAgentsMd(): Promise<void> {
   // Preflight-only initialization: never rewrite an existing project AGENTS.md.
   if (existsSync(PROJECT_AGENTS_MD)) return;
+  let migrationPending = false;
+  try {
+    migrationPending = isMigrationSafetyPending(getSettings().security);
+  } catch {}
+  if (migrationPending) {
+    throw new Error("A reviewed AGENTS.md must exist while migration validation is pending.");
+  }
 
   const promptContent = (await loadPrompts()).trim();
   const managedBlock = [
@@ -645,6 +662,12 @@ export function setPermissionMode(mode: PermissionMode): void {
 }
 
 function buildSecurityArgs(security: SecurityConfig): string[] {
+  if (isDeliverySuppressedForSecurity(security)) {
+    if (security.level === "unrestricted") {
+      throw new Error("Delivery suppression refuses security.level=unrestricted");
+    }
+    return deliverySuppressionSecurityArgs();
+  }
   const permissionMode = getPermissionMode();
   const sandbox = permissionMode === "plan" || security.level === "locked" || security.level === "strict"
     ? "read-only"
@@ -790,7 +813,8 @@ async function execCodex(
   agentName?: string,
   timeoutCategory?: string,
   onChunk?: (text: string) => void,
-  onToolEvent?: (line: string) => void
+  onToolEvent?: (line: string) => void,
+  profileOverride?: string,
 ): Promise<RunResult> {
   mainRunCount++;
   persistRunCount();
@@ -801,7 +825,7 @@ async function execCodex(
   let rotationSummary: string | null = null;
   if (!threadId && !agentName) {
     const { session: sessionConfig } = getSettings();
-    if (sessionConfig.autoRotate) {
+    if (sessionConfig.autoRotate && !isMigrationSafetyPending(getSettings().security)) {
       const peeked = await peekSession();
       if (peeked && needsRotation(peeked, sessionConfig)) {
         rotationSummary = await rotateSession(sessionConfig);
@@ -820,6 +844,13 @@ async function execCodex(
 
   const settings = getSettings();
   const { security, model, api, fallback, agentic, watchdog } = settings;
+  const suppressedProfile = resolveSuppressedDeliveryProfile(
+    security.suppressedJobProfile,
+    isDeliverySuppressedForSecurity(security),
+  );
+  const effectiveProfile = suppressedProfile
+    ? requireAutomationProfile(undefined, security.allowedJobProfiles, suppressedProfile)
+    : profileOverride;
 
   // Determine which model to use based on agentic routing
   let primaryConfig: ModelConfig;
@@ -864,13 +895,14 @@ async function execCodex(
 
   // The adapter captures the thread id and final agent message from Codex JSONL events.
   const args = [CODEX_EXECUTABLE, "-p", prompt, "--output-format", "stream-json", "--verbose", ...securityArgs];
+  if (effectiveProfile) args.push("--codex-profile", effectiveProfile);
   if (reasoningEffort) args.push("--reasoning-effort", reasoningEffort);
 
   if (!isNew) {
     args.push("--resume", existing.sessionId);
   }
 
-  // Build per-run context. Codex also discovers AGENTS.md natively.
+  // Build per-run context. Codex discovers AGENTS.md natively.
   // This is passed on every invocation so dynamic plugin context stays current.
   // Prompt files (IDENTITY.md, USER.md, SOUL.md) are embedded in AGENTS.md.
   const appendParts: string[] = [
@@ -878,13 +910,6 @@ async function execCodex(
   ];
 
   if (rotationSummary) appendParts.push(`Context from the previous session:\n\n${rotationSummary}`);
-
-  try {
-    const agentsMd = await Bun.file(PROJECT_AGENTS_MD).text();
-    if (agentsMd.trim()) appendParts.push(agentsMd.trim());
-  } catch (e) {
-    console.error(`[${new Date().toLocaleTimeString()}] Failed to read project AGENTS.md:`, e);
-  }
 
   // Plugins: before_prompt_build — lets plugins inject system context
   if (pm) {
@@ -913,6 +938,8 @@ async function execCodex(
     );
     const fallbackSession = await getFallbackSession(agentName, threadId);
     const fallbackArgs = [CODEX_EXECUTABLE, "-p", prompt, "--output-format", "stream-json", "--verbose", ...securityArgs];
+    if (effectiveProfile) fallbackArgs.push("--codex-profile", effectiveProfile);
+    if (reasoningEffort) fallbackArgs.push("--reasoning-effort", reasoningEffort);
     if (fallbackSession) {
       fallbackArgs.push("--resume", fallbackSession.sessionId);
     }
@@ -1200,9 +1227,10 @@ export async function run(
   agentName?: string,
   timeoutCategory?: string,
   onChunk?: (text: string) => void,
-  onToolEvent?: (line: string) => void
+  onToolEvent?: (line: string) => void,
+  profileOverride?: string,
 ): Promise<RunResult> {
-  return enqueue(() => execCodex(name, prompt, threadId, modelOverride, timeoutMs, agentName, timeoutCategory, onChunk, onToolEvent), threadId);
+  return enqueue(() => execCodex(name, prompt, threadId, modelOverride, timeoutMs, agentName, timeoutCategory, onChunk, onToolEvent, profileOverride), threadId);
 }
 
 async function streamCodex(
@@ -1217,7 +1245,7 @@ async function streamCodex(
   // Rotate the global session if thresholds are exceeded (mirrors the check in execCodex).
   let streamRotationSummary: string | null = null;
   const { session: streamSessionConfig } = getSettings();
-  if (streamSessionConfig.autoRotate) {
+  if (streamSessionConfig.autoRotate && !isMigrationSafetyPending(getSettings().security)) {
     const streamPeeked = await peekSession();
     if (streamPeeked && needsRotation(streamPeeked, streamSessionConfig)) {
       streamRotationSummary = await rotateSession(streamSessionConfig);
@@ -1226,6 +1254,13 @@ async function streamCodex(
 
   const existing = await getSession();
   const { security, model: configuredModel, api, agentic } = getSettings();
+  const suppressedProfile = resolveSuppressedDeliveryProfile(
+    security.suppressedJobProfile,
+    isDeliverySuppressedForSecurity(security),
+  );
+  const effectiveProfile = suppressedProfile
+    ? requireAutomationProfile(undefined, security.allowedJobProfiles, suppressedProfile)
+    : undefined;
   const routing = agentic.enabled ? selectModel(prompt, agentic.modes, agentic.defaultMode) : undefined;
   const model = routing?.model ?? configuredModel;
   const securityArgs = buildSecurityArgs(security);
@@ -1239,6 +1274,7 @@ async function streamCodex(
   // so we can unblock the UI as soon as Codex acknowledges, not after sub-agents finish.
   // --verbose is required for stream-json to produce output in -p (print) mode.
   const args = [CODEX_EXECUTABLE, "-p", prompt, "--output-format", "stream-json", "--verbose", ...securityArgs];
+  if (effectiveProfile) args.push("--codex-profile", effectiveProfile);
   if (routing) args.push("--reasoning-effort", routing.reasoningEffort);
 
   if (existing) args.push("--resume", existing.sessionId);
@@ -1246,11 +1282,6 @@ async function streamCodex(
   const appendParts: string[] = ["You are running inside ClaudeClaw through the Codex CLI."];
 
   if (streamRotationSummary) appendParts.push(`Context from the previous session:\n\n${streamRotationSummary}`);
-
-  try {
-    const agentsMd = await Bun.file(PROJECT_AGENTS_MD).text();
-    if (agentsMd.trim()) appendParts.push(agentsMd.trim());
-  } catch {}
 
   // Plugins: before_prompt_build
   if (streamPm) {
@@ -1409,7 +1440,7 @@ const FORK_SYSTEM_PROMPT = [
   "• Short factual answers",
   "• Reporting on what the main agent is currently doing",
   "",
-  `Main session info lives at: /project/.claude/claudeclaw/session.json`,
+  `Main session info lives at: ${join(RUNTIME_DIR, "session.json")}`,
   `Session JSONL transcripts dir: ${CODEX_SESSIONS_DIR}`,
   "To peek at main agent progress: read session.json for the session ID, then read the .jsonl file in the transcripts dir.",
   "Each JSONL line is a turn. The last few lines show what the main agent is currently doing.",
@@ -1428,10 +1459,23 @@ const FORK_TIMEOUT_MS = 120_000;
  * Uses the same collectStream + timeout pattern as the main runner so forks
  * cannot hang indefinitely or grow memory unbounded.
  */
-export async function runFork(prompt: string): Promise<RunResult> {
-  const { api, security } = getSettings();
+export async function runFork(prompt: string, timeoutMs = FORK_TIMEOUT_MS): Promise<RunResult> {
+  return runDetachedPrompt(prompt, timeoutMs, buildSecurityArgs(getSettings().security));
+}
+
+/** Isolated classifier path for untrusted text: no shell, apps, web, hooks, plugins, or MCP. */
+export async function runIsolatedClassifier(prompt: string, timeoutMs = 15_000): Promise<RunResult> {
+  return runDetachedPrompt(prompt, timeoutMs, deliverySuppressionSecurityArgs(false));
+}
+
+async function runDetachedPrompt(
+  prompt: string,
+  timeoutMs: number,
+  securityArgs: string[],
+): Promise<RunResult> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error("Fork timeout must be positive");
+  const { api } = getSettings();
   const baseEnv = cleanSpawnEnv();
-  const securityArgs = buildSecurityArgs(security);
 
   const args = [
     CODEX_EXECUTABLE, "-p", prompt,
@@ -1454,8 +1498,8 @@ export async function runFork(prompt: string): Promise<RunResult> {
   const timeoutPromise = new Promise<never>((_, reject) => {
     timeoutId = setTimeout(() => {
       try { proc.kill(); } catch {}
-      reject(new Error(`Fork timed out after ${FORK_TIMEOUT_MS / 1000}s`));
-    }, FORK_TIMEOUT_MS);
+      reject(new Error(`Fork timed out after ${timeoutMs / 1000}s`));
+    }, timeoutMs);
   });
 
   let rawStdout: string;

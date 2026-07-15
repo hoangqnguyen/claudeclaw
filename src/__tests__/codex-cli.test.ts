@@ -25,6 +25,10 @@ describe("Codex CLI adapter", () => {
     ]);
   });
 
+  it("sets an allowlisted job profile before the exec subcommand", () => {
+    expect(buildCodexArgs({ profile: "neuvis-read" }).slice(0, 4)).toEqual(["codex", "-p", "neuvis-read", "exec"]);
+  });
+
   it("keeps runtime context in stdin", () => {
     const prompt = buildCodexPrompt("hello", ["policy"]);
     expect(prompt).toContain("<codexclaw-context>\npolicy\n</codexclaw-context>");

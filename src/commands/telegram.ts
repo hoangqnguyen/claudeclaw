@@ -3,7 +3,7 @@ import { wrapUntrusted } from "../prompt-safety";
 import { isAllowed } from "../allowlist";
 import { extractErrorDetail } from "../messaging";
 import { loadPendingResume } from "../pending-resume";
-import { getSettings, loadSettings } from "../config";
+import { getSettings, initConfig, loadSettings } from "../config";
 import { transcribeAudioToText } from "../whisper";
 import { resetSession, resetFallbackSession, peekSession } from "../sessions";
 import { peekThreadSession, removeThreadSession } from "../sessionManager";
@@ -13,6 +13,8 @@ import { findSessionJsonlPath } from "../sessionFiles";
 import { resolveSkillPrompt, listSkills } from "../skills";
 import { mkdir } from "node:fs/promises";
 import { extname, join } from "node:path";
+import { INBOX_DIR } from "../runtime-paths";
+import { isDeliverySuppressed } from "../delivery";
 import { isWizardTrigger, hasActiveWizard, handleWizardInput } from "./plugin-wizard";
 import { acquireTelegramPollingLease } from "../telegram-lease";
 
@@ -394,6 +396,7 @@ async function callApi<T>(
   body?: Record<string, unknown>,
   externalSignal?: AbortSignal,
 ): Promise<T> {
+  if (isDeliverySuppressed()) throw new Error("Delivery is suppressed; Telegram API access is disabled");
   // Add 15s buffer on top of Telegram's own long-poll timeout (default 30s)
   const telegramTimeout = (body?.timeout as number | undefined) ?? 0;
   const httpTimeout = Math.max(30_000, (telegramTimeout + 15) * 1000);
@@ -448,6 +451,7 @@ async function sendDocumentToChat(
   filePath: string,
   threadId?: number
 ): Promise<void> {
+  if (isDeliverySuppressed()) throw new Error("Delivery is suppressed; Telegram delivery is disabled");
   const file = Bun.file(filePath);
   if (!(await file.exists())) {
     console.error(`[Telegram] sendDocument: file not found: ${filePath}`);
@@ -646,6 +650,7 @@ function extractVoiceDirectives(text: string): { cleanedText: string; voicePaths
 }
 
 async function sendVoiceMessage(token: string, chatId: number, voicePath: string, threadId?: number): Promise<void> {
+  if (isDeliverySuppressed()) throw new Error("Delivery is suppressed; Telegram delivery is disabled");
   const form = new FormData();
   form.append("chat_id", String(chatId));
   if (threadId) form.append("message_thread_id", String(threadId));
@@ -825,7 +830,7 @@ async function downloadImageFromMessage(token: string, message: TelegramMessage)
   const response = await fetch(downloadUrl);
   if (!response.ok) throw new Error(`Telegram file download failed: ${response.status} ${response.statusText}`);
 
-  const dir = join(process.cwd(), ".claude", "claudeclaw", "inbox", "telegram");
+  const dir = join(INBOX_DIR, "telegram");
   await mkdir(dir, { recursive: true });
 
   const remoteExt = extname(remotePath);
@@ -856,7 +861,7 @@ async function downloadVoiceFromMessage(token: string, message: TelegramMessage)
   const response = await fetch(downloadUrl);
   if (!response.ok) throw new Error(`Telegram file download failed: ${response.status} ${response.statusText}`);
 
-  const dir = join(process.cwd(), ".claude", "claudeclaw", "inbox", "telegram");
+  const dir = join(INBOX_DIR, "telegram");
   await mkdir(dir, { recursive: true });
 
   const remoteExt = extname(remotePath);
@@ -904,7 +909,7 @@ async function downloadDocumentFromMessage(
     throw new Error(`Telegram file download failed: ${response.status} ${response.statusText}`);
   }
 
-  const dir = join(process.cwd(), ".claude", "claudeclaw", "inbox", "telegram");
+  const dir = join(INBOX_DIR, "telegram");
   await mkdir(dir, { recursive: true });
 
   const originalName = doc.file_name ?? `document${extname(remotePath) || ""}`;
@@ -937,7 +942,7 @@ async function downloadMediaFromMessage(
     throw new Error(`Telegram file download failed: ${response.status} ${response.statusText}`);
   }
 
-  const dir = join(process.cwd(), ".claude", "claudeclaw", "inbox", "telegram");
+  const dir = join(INBOX_DIR, "telegram");
   await mkdir(dir, { recursive: true });
 
   const ext = extname(media.fileName) || extname(remotePath) || "";
@@ -1853,6 +1858,7 @@ async function poll(
 export { sendMessage };
 
 function stopPollingSignal(): void {
+  pollingGeneration++;
   running = false;
   activePollAbort?.abort();
 }
@@ -1884,9 +1890,16 @@ async function runPendingResumeTelegram(): Promise<void> {
 
 /** Start polling in-process (called by start.ts when token is configured). */
 export async function startPolling(debug = false): Promise<boolean> {
+  if (isDeliverySuppressed()) throw new Error("Delivery is suppressed; Telegram polling is disabled");
   if (isPolling || activePollPromise) return true;
   const config = getSettings().telegram;
+  if (!config.receiveEnabled) return false;
+  const gen = ++pollingGeneration;
   const lease = await acquireTelegramPollingLease(config.token);
+  if (pollingGeneration !== gen) {
+    if (lease.ok) await lease.release();
+    return false;
+  }
   if (lease.ok === false) {
     const holder = lease.owner
       ? `PID ${lease.owner.pid} in ${lease.owner.projectPath}`
@@ -1899,7 +1912,6 @@ export async function startPolling(debug = false): Promise<boolean> {
   running = true;
   isPolling = true;
   telegramDebug = debug;
-  const gen = ++pollingGeneration;
   const controller = new AbortController();
   activePollAbort = controller;
   const task = (async () => {
@@ -1935,7 +1947,10 @@ export async function stopPolling(): Promise<void> {
 
 /** Standalone entry point (bun run src/index.ts telegram) */
 export async function telegram() {
-  await loadSettings();
+  if (isDeliverySuppressed()) throw new Error("Delivery is suppressed; Telegram is disabled");
+  await initConfig();
+  const settings = await loadSettings();
+  if (settings.security.migrationPending) throw new Error("Migration validation is pending; Telegram is disabled");
   await ensureProjectAgentsMd();
   if (!await startPolling()) {
     process.exitCode = 1;

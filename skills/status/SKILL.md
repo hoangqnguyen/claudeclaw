@@ -7,4 +7,4 @@ description: Show the current project's ClaudeClaw daemon, heartbeat, job, and c
 
 Resolve the plugin root as two directories above this SKILL.md, then run bun run <plugin-root>/src/index.ts status from the user's current project.
 
-Report the result concisely. If the daemon is running, also read .claude/claudeclaw/state.json and report its web port and enabled channels. Never expose tokens from settings.json.
+Report the CLI result concisely. The command resolves the owned machine-local state directory and reports heartbeat/jobs from there. Never guess a legacy project-state path or expose tokens from settings.json.

@@ -1,8 +1,10 @@
 import { backupSession } from "../sessions";
 import { checkExistingDaemon } from "../pid";
 import { stop } from "./stop";
+import { initConfig } from "../config";
 
 export async function clear() {
+  await initConfig();
   const backup = await backupSession();
 
   if (backup) {

@@ -1,48 +1,39 @@
-import { writeFile, unlink, readdir, readFile } from "fs/promises";
+import { unlink, readdir } from "fs/promises";
+import { existsSync } from "fs";
 import { join } from "path";
-import { homedir } from "os";
-import { getPidPath, cleanupPidFile } from "../pid";
+import { getPidPath, inspectPidAt, removePidOwnerIfMatches, signalPidOwner } from "../pid";
+import { RUNTIME_DIR, assertDefaultRuntimeOwner, assertRuntimeOwner, getLocalProjectsRoot } from "../runtime-paths";
 
-const CLAUDE_DIR = join(process.cwd(), ".claude");
-const HEARTBEAT_DIR = join(CLAUDE_DIR, "claudeclaw");
-const STATUSLINE_FILE = join(CLAUDE_DIR, "statusline.cjs");
-const CLAUDE_SETTINGS_FILE = join(CLAUDE_DIR, "settings.json");
-
-async function teardownStatusline() {
-  try {
-    const settings = await Bun.file(CLAUDE_SETTINGS_FILE).json();
-    delete settings.statusLine;
-    await writeFile(CLAUDE_SETTINGS_FILE, JSON.stringify(settings, null, 2) + "\n");
-  } catch {
-    // file doesn't exist, nothing to clean up
-  }
-
-  try {
-    await unlink(STATUSLINE_FILE);
-  } catch {
-    // already gone
-  }
-}
+const HEARTBEAT_DIR = RUNTIME_DIR;
 
 export async function stop() {
+  if (!existsSync(RUNTIME_DIR)) {
+    console.log("No daemon is running (runtime state not found).");
+    process.exit(0);
+  }
+  await assertRuntimeOwner();
   const pidFile = getPidPath();
-  let pid: string;
-  try {
-    pid = (await Bun.file(pidFile).text()).trim();
-  } catch {
+  const inspection = await inspectPidAt(pidFile);
+  if (inspection.status === "missing") {
     console.log("No daemon is running (PID file not found).");
     process.exit(0);
   }
 
-  try {
-    process.kill(Number(pid), "SIGTERM");
-    console.log(`Stopped daemon (PID ${pid}).`);
-  } catch {
-    console.log(`Daemon process ${pid} already dead.`);
+  const pid = inspection.owner.pid;
+  if (inspection.status === "legacy-live") {
+    console.error(`Refusing to signal PID ${pid}: this legacy PID file has no process-creation fingerprint.`);
+    console.error("Stop that daemon manually, then remove its daemon.pid file.");
+    process.exit(1);
   }
-
-  await cleanupPidFile();
-  await teardownStatusline();
+  if (inspection.status === "dead" || inspection.status === "reused") {
+    console.log(`Daemon owner ${pid} is no longer running.`);
+    await removePidOwnerIfMatches(pidFile, inspection.owner);
+  } else if (signalPidOwner(inspection.owner, "SIGTERM")) {
+    console.log(`Stop requested for daemon (PID ${pid}).`);
+  } else {
+    console.log(`Daemon owner ${pid} is no longer running.`);
+    await removePidOwnerIfMatches(pidFile, inspection.owner);
+  }
 
   try {
     await unlink(join(HEARTBEAT_DIR, "state.json"));
@@ -54,10 +45,10 @@ export async function stop() {
 }
 
 export async function stopAll() {
-  const projectsDir = join(homedir(), ".claude", "projects");
-  let dirs: string[];
+  const projectsDir = getLocalProjectsRoot();
+  let dirs: Array<{ name: string; isDirectory(): boolean }>;
   try {
-    dirs = await readdir(projectsDir);
+    dirs = await readdir(projectsDir, { withFileTypes: true });
   } catch {
     console.log("No projects found.");
     process.exit(0);
@@ -65,22 +56,45 @@ export async function stopAll() {
 
   let found = 0;
   for (const dir of dirs) {
-    const projectPath = "/" + dir.slice(1).replace(/-/g, "/");
-    const pidFile = join(projectPath, ".claude", "claudeclaw", "daemon.pid");
+    if (!dir.isDirectory()) continue;
+    const runtimeDir = join(projectsDir, dir.name);
+    const pidFile = join(runtimeDir, "daemon.pid");
+    let projectPath: string;
 
-    let pid: string;
     try {
-      pid = (await readFile(pidFile, "utf-8")).trim();
-      process.kill(Number(pid), 0);
+      const owner = await assertDefaultRuntimeOwner(runtimeDir);
+      projectPath = owner.projectRoot;
     } catch {
+      continue;
+    }
+
+    let inspection: Awaited<ReturnType<typeof inspectPidAt>>;
+    try {
+      inspection = await inspectPidAt(pidFile);
+    } catch {
+      console.log(`Refused unreadable daemon state - ${projectPath}`);
+      continue;
+    }
+    if (inspection.status === "missing") continue;
+    const pid = inspection.owner.pid;
+    if (inspection.status === "dead" || inspection.status === "reused") {
+      await removePidOwnerIfMatches(pidFile, inspection.owner);
+      continue;
+    }
+
+    if (inspection.status === "legacy-live") {
+      console.log(`Refused unverifiable legacy PID ${pid} - ${projectPath}`);
       continue;
     }
 
     found++;
     try {
-      process.kill(Number(pid), "SIGTERM");
+      if (!signalPidOwner(inspection.owner, "SIGTERM")) {
+        await removePidOwnerIfMatches(pidFile, inspection.owner);
+        console.log(`Stale PID ${pid} - ${projectPath}`);
+        continue;
+      }
       console.log(`\x1b[33m■ Stopped\x1b[0m PID ${pid} — ${projectPath}`);
-      try { await unlink(pidFile); } catch {}
     } catch {
       console.log(`\x1b[31m✗ Failed to stop\x1b[0m PID ${pid} — ${projectPath}`);
     }

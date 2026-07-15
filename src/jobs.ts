@@ -11,6 +11,8 @@ export interface Job {
   notify: true | false | "error";
   /** When set, overrides the global model for this job. Useful for routing cheap tasks to haiku. */
   model?: string;
+  /** Allowlisted Codex profile used to constrain this job's MCP servers and rules. */
+  profile?: string;
   /** When set, overrides the global session timeout for this job (in seconds). */
   timeoutSeconds?: number;
   /** If set, this job is scoped to an agent. */
@@ -68,6 +70,10 @@ function parseJobFile(name: string, content: string): Job | null {
   const modelLine = lines.find((l) => l.startsWith("model:"));
   const model = modelLine ? parseFrontmatterValue(modelLine.replace("model:", "")) || undefined : undefined;
 
+  const profileLine = lines.find((l) => l.startsWith("profile:"));
+  const profileRaw = profileLine ? parseFrontmatterValue(profileLine.replace("profile:", "")) : "";
+  const profile = /^[a-zA-Z0-9_-]+$/.test(profileRaw) ? profileRaw : undefined;
+
   const timeoutLine = lines.find((l) => l.startsWith("timeout:"));
   const timeoutRaw = timeoutLine ? parseFrontmatterValue(timeoutLine.replace("timeout:", "")) : "";
   const timeoutParsed = timeoutRaw ? parseInt(timeoutRaw, 10) : NaN;
@@ -96,7 +102,7 @@ function parseJobFile(name: string, content: string): Job | null {
   const retryDelayLine = lines.find((l) => l.startsWith("retry_delay:"));
   const retryDelay = retryDelayLine ? parseInt(parseFrontmatterValue(retryDelayLine.replace("retry_delay:", "")), 10) || undefined : undefined;
 
-  return { name, schedule, prompt, recurring, notify, model, timeoutSeconds, agent, label, enabled, retry, retryDelay };
+  return { name, schedule, prompt, recurring, notify, model, profile, timeoutSeconds, agent, label, enabled, retry, retryDelay };
 }
 
 export async function loadJobs(): Promise<Job[]> {

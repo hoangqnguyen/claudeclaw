@@ -4,19 +4,15 @@ import { existsSync } from "fs";
 import { normalizeTimezoneName, resolveTimezoneOffsetMinutes } from "./timezone";
 import { parseWatchdogConfig, type WatchdogConfig } from "./watchdog";
 import { parsePlugins, type PluginEntry } from "./plugins";
+import { DEFAULT_JOBS_DIR, LOGS_DIR, PROJECT_CLAUDECLAW_DIR, RUNTIME_DIR, SETTINGS_FILE, ensureRuntimeOwner, runtimeIsLocal, runtimeIsOutsideProject } from "./runtime-paths";
 
 /** Re-exported under the name used in the Settings interface. */
 export type WatchdogSettings = WatchdogConfig;
 
-const HEARTBEAT_DIR = join(process.cwd(), ".claude", "claudeclaw");
-const SETTINGS_FILE = join(HEARTBEAT_DIR, "settings.json");
-const DEFAULT_JOBS_DIR = join(HEARTBEAT_DIR, "jobs");
-const LOGS_DIR = join(HEARTBEAT_DIR, "logs");
-
 /** Default Codex session timeout (30 minutes). Exported so runner.ts can reference the same value. */
 export const DEFAULT_SESSION_TIMEOUT_MS = 30 * 60 * 1000;
 
-export const DEFAULT_IMAGE_OUTPUT_ROOT = join(HEARTBEAT_DIR, "outbox", "discord");
+export const DEFAULT_IMAGE_OUTPUT_ROOT = join(PROJECT_CLAUDECLAW_DIR, "outbox", "discord");
 
 export function getJobsDir(): string {
   if (cached?.jobsDir) {
@@ -79,13 +75,14 @@ const DEFAULT_SETTINGS: Settings = {
     enabled: false,
     interval: 15,
     prompt: "",
+    profile: "",
     excludeWindows: [],
     forwardToTelegram: true,
   },
   telegram: { token: "", allowedUserIds: [], listenChats: [], receiveEnabled: true, dmIsolation: "shared" },
-  discord: { token: "", allowedUserIds: [], listenChannels: [], listenGuilds: [], allowedGuilds: [], imageOutputRoots: [], streaming: false },
-  slack: { botToken: "", appToken: "", allowedUserIds: [], listenChannels: [], allowBots: [], allowBotIds: [] },
-  security: { level: "moderate", allowedTools: [], disallowedTools: [] },
+  discord: { token: "", receiveEnabled: true, allowedUserIds: [], listenChannels: [], listenGuilds: [], allowedGuilds: [], imageOutputRoots: [], streaming: false },
+  slack: { botToken: "", appToken: "", receiveEnabled: true, allowedUserIds: [], listenChannels: [], allowBots: [], allowBotIds: [] },
+  security: { level: "moderate", allowedTools: [], disallowedTools: [], allowedJobProfiles: [], suppressedJobProfile: "", migrationPending: false },
   web: { enabled: false, host: "127.0.0.1", port: 4632 },
   stt: { baseUrl: "", model: "" },
   sessionTimeoutMs: DEFAULT_SESSION_TIMEOUT_MS,
@@ -105,6 +102,7 @@ export interface HeartbeatConfig {
   enabled: boolean;
   interval: number;
   prompt: string;
+  profile: string;
   excludeWindows: HeartbeatExcludeWindow[];
   forwardToTelegram: boolean;
 }
@@ -129,6 +127,8 @@ export interface TelegramConfig {
 
 export interface DiscordConfig {
   token: string;
+  /** When false, keep outbound Discord delivery available without opening the gateway. */
+  receiveEnabled: boolean;
   allowedUserIds: string[]; // Discord snowflake IDs exceed Number.MAX_SAFE_INTEGER
   listenChannels: string[]; // Channel IDs where bot responds to all messages (no mention needed)
   listenGuilds: string[]; // Guild IDs where bot responds to all messages in any channel/thread
@@ -141,6 +141,8 @@ export interface DiscordConfig {
 export interface SlackConfig {
   botToken: string;       // xoxb-... bot token
   appToken: string;       // xapp-... Socket Mode token
+  /** When false, keep outbound Slack delivery available without opening Socket Mode. */
+  receiveEnabled: boolean;
   allowedUserIds: string[];
   listenChannels: string[]; // Channel IDs where bot responds without @mention
   allowBots: string[];    // Channel IDs where bot-posted messages are passed through
@@ -157,6 +159,9 @@ export interface SecurityConfig {
   level: SecurityLevel;
   allowedTools: string[];
   disallowedTools: string[];
+  allowedJobProfiles: string[];
+  suppressedJobProfile: string;
+  migrationPending: boolean;
 }
 
 export interface TimeoutsConfig {
@@ -248,7 +253,11 @@ export interface SessionConfig {
 let cached: Settings | null = null;
 
 export async function initConfig(): Promise<void> {
-  await mkdir(HEARTBEAT_DIR, { recursive: true });
+  await mkdir(PROJECT_CLAUDECLAW_DIR, { recursive: true });
+  if (!runtimeIsOutsideProject(process.cwd(), RUNTIME_DIR) || !runtimeIsLocal(RUNTIME_DIR)) {
+    throw new Error(`Unsafe runtime state directory: ${RUNTIME_DIR}`);
+  }
+  await ensureRuntimeOwner(RUNTIME_DIR, process.cwd());
   await mkdir(getJobsDir(), { recursive: true });
   await mkdir(LOGS_DIR, { recursive: true });
 
@@ -342,6 +351,9 @@ function parseSettings(
       enabled: raw.heartbeat?.enabled ?? false,
       interval: raw.heartbeat?.interval ?? 15,
       prompt: raw.heartbeat?.prompt ?? "",
+      profile: typeof raw.heartbeat?.profile === "string" && /^[a-zA-Z0-9_-]+$/.test(raw.heartbeat.profile.trim())
+        ? raw.heartbeat.profile.trim()
+        : "",
       excludeWindows: parseExcludeWindows(raw.heartbeat?.excludeWindows),
       forwardToTelegram: raw.heartbeat?.forwardToTelegram ?? false,
     },
@@ -357,6 +369,7 @@ function parseSettings(
     },
     discord: {
       token: process.env.DISCORD_TOKEN?.trim() || (typeof raw.discord?.token === "string" ? raw.discord.token.trim() : ""),
+      receiveEnabled: raw.discord?.receiveEnabled !== false,
       allowedUserIds: Array.isArray(discordUserIds) && discordUserIds.length > 0
         ? discordUserIds
         : Array.isArray(raw.discord?.allowedUserIds)
@@ -384,6 +397,7 @@ function parseSettings(
     slack: {
       botToken: process.env.SLACK_BOT_TOKEN?.trim() || (typeof raw.slack?.botToken === "string" ? raw.slack.botToken.trim() : ""),
       appToken: process.env.SLACK_APP_TOKEN?.trim() || (typeof raw.slack?.appToken === "string" ? raw.slack.appToken.trim() : ""),
+      receiveEnabled: raw.slack?.receiveEnabled !== false,
       allowedUserIds: Array.isArray(raw.slack?.allowedUserIds) ? raw.slack.allowedUserIds.map(String) : [],
       listenChannels: Array.isArray(raw.slack?.listenChannels) ? raw.slack.listenChannels.map(String) : [],
       allowBots: Array.isArray(raw.slack?.allowBots) ? raw.slack.allowBots.map(String) : [],
@@ -397,6 +411,13 @@ function parseSettings(
       disallowedTools: Array.isArray(raw.security?.disallowedTools)
         ? raw.security.disallowedTools
         : [],
+      allowedJobProfiles: Array.isArray(raw.security?.allowedJobProfiles)
+        ? raw.security.allowedJobProfiles.map(String).filter((value: string) => /^[a-zA-Z0-9_-]+$/.test(value))
+        : [],
+      suppressedJobProfile: typeof raw.security?.suppressedJobProfile === "string" && /^[a-zA-Z0-9_-]+$/.test(raw.security.suppressedJobProfile.trim())
+        ? raw.security.suppressedJobProfile.trim()
+        : "",
+      migrationPending: raw.security?.migrationPending === true,
     },
     web: {
       enabled: raw.web?.enabled ?? false,

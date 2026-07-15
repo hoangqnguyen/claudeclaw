@@ -1,6 +1,5 @@
 import { join } from "path";
-
-const HEARTBEAT_DIR = join(process.cwd(), ".claude", "claudeclaw");
+import { RUNTIME_DIR } from "./runtime-paths";
 
 // Write state.json so the statusline script can read fresh data
 export interface StateData {
@@ -26,7 +25,7 @@ export interface StateData {
 
 export async function writeState(state: StateData) {
   await Bun.write(
-    join(HEARTBEAT_DIR, "state.json"),
+    join(RUNTIME_DIR, "state.json"),
     JSON.stringify(state) + "\n"
   );
 }

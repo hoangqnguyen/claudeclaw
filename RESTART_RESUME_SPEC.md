@@ -39,7 +39,7 @@ ClaudeClaw provides a file-based mechanism for agents to schedule a **session co
 1. Before triggering the restart, the agent writes `pending-resume.json` to a well-known location:
 
 ```json
-// .claude/claudeclaw/pending-resume.json
+// <runtime-dir>/pending-resume.json
 {
   "transport": "discord",
   "channelId": "1234567890",
@@ -112,13 +112,15 @@ ClaudeClaw already has all the session resume infrastructure needed for this (th
 
 If other sessions are running concurrently (e.g. a long-running thread task), an agent that restarts immediately will interrupt them mid-run.
 
-ClaudeClaw writes the current active session count to `.claude/claudeclaw/active-runs` (a plain integer file) whenever a session starts or finishes. Agents can read this to decide whether to wait before restarting.
+ClaudeClaw writes the current active session count to `<runtime-dir>/active-runs` (a plain integer file) whenever a session starts or finishes. Resolve the mandatory project-owned machine-local directory with `prepare`; do not guess it from the project path.
 
 **Recommended pattern:**
 
 ```bash
+RUNTIME_DIR="$(bun run <plugin-root>/src/index.ts prepare | sed -n 's/^Runtime state: //p')"
+
 # Count active sessions. My own session is included, so "idle" means count == 1.
-count=$(cat .claude/claudeclaw/active-runs 2>/dev/null || echo 1)
+count=$(cat "$RUNTIME_DIR/active-runs" 2>/dev/null || echo 1)
 if [ "$count" -gt 1 ]; then
   # Post the waiting notification directly via the transport API — NOT as response text.
   # The CC session ends with a restart, so anything in the response stream is lost.
@@ -128,13 +130,13 @@ if [ "$count" -gt 1 ]; then
     -H "Content-Type: application/json" \
     -d "{\"content\": \"Waiting for $((count - 1)) other session(s) to finish before restarting...\"}"
 
-  while [ "$(cat .claude/claudeclaw/active-runs 2>/dev/null || echo 1)" -gt 1 ]; do
+  while [ "$(cat "$RUNTIME_DIR/active-runs" 2>/dev/null || echo 1)" -gt 1 ]; do
     sleep 5
   done
 fi
 
-# Write pending-resume.json, then trigger detached restart
-cat > .claude/claudeclaw/pending-resume.json <<'EOF'
+# Write pending-resume.json in the runtime directory, then trigger detached restart
+cat > "$RUNTIME_DIR/pending-resume.json" <<'EOF'
 { ... }
 EOF
 nohup bash -c 'sleep 2 && sudo systemctl restart my-service' &

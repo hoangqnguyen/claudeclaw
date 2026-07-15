@@ -1,11 +1,11 @@
-import { writeFile, unlink, mkdir } from "fs/promises";
 import { extractErrorDetail } from "../messaging";
 import { join } from "path";
+import { existsSync } from "fs";
 import { run, runUserMessage, streamUserMessage, bootstrap, ensureProjectAgentsMd, loadHeartbeatPromptTemplate, isRateLimited, getRateLimitResetAt, wasRateLimitNotified, markRateLimitNotified } from "../runner";
 import { writeState, type StateData } from "../statusline";
 import { cronMatches, nextCronMatch } from "../cron";
 import { clearJobSchedule, loadJobs, snapshotJobFrontmatter } from "../jobs";
-import { writePidFile, cleanupPidFile, checkExistingDaemon } from "../pid";
+import { writePidFile, cleanupPidFile, checkExistingDaemon, getPidPath, inspectPidAt, isPidOwnerLive, readLivePidAt, signalPidOwner } from "../pid";
 import { initConfig, loadSettings, reloadSettings, resolvePrompt, type HeartbeatConfig, type Settings } from "../config";
 import { getDayAndMinuteAtOffset, buildClockPromptPrefix } from "../timezone";
 import { startWebUi, type WebServerHandle } from "../web";
@@ -13,111 +13,9 @@ import { getOrCreateWebToken } from "../ui/auth";
 import type { Job } from "../jobs";
 import { isWizardTrigger, hasActiveWizard, handleWizardInput } from "./plugin-wizard";
 import { PluginManager, setPluginManager } from "../plugins";
-
-const CLAUDE_DIR = join(process.cwd(), ".claude");
-const HEARTBEAT_DIR = join(CLAUDE_DIR, "claudeclaw");
-const STATUSLINE_FILE = join(CLAUDE_DIR, "statusline.cjs");
-const CLAUDE_SETTINGS_FILE = join(CLAUDE_DIR, "settings.json");
-
-// --- Statusline setup/teardown ---
-
-const STATUSLINE_SCRIPT = `#!/usr/bin/env node
-const { readFileSync } = require("fs");
-const { join } = require("path");
-
-const DIR = join(__dirname, "claudeclaw");
-const STATE_FILE = join(DIR, "state.json");
-const PID_FILE = join(DIR, "daemon.pid");
-
-const R = "\\x1b[0m";
-const DIM = "\\x1b[2m";
-const RED = "\\x1b[31m";
-const GREEN = "\\x1b[32m";
-
-function stripAnsi(s) { return s.replace(/\\x1b\\[[0-9;]*m/g, ""); }
-function visibleLen(s) {
-  var clean = stripAnsi(s);
-  var len = 0;
-  for (var i = 0; i < clean.length; i++) {
-    var code = clean.codePointAt(i);
-    if (code > 0xffff) { i++; len += 2; }
-    else { len++; }
-  }
-  return len;
-}
-
-function fmt(ms) {
-  if (ms <= 0) return GREEN + "now!" + R;
-  var s = Math.floor(ms / 1000);
-  var h = Math.floor(s / 3600);
-  var m = Math.floor((s % 3600) / 60);
-  if (h > 0) return h + "h " + m + "m";
-  if (m > 0) return m + "m";
-  return (s % 60) + "s";
-}
-
-function alive() {
-  try {
-    var pid = readFileSync(PID_FILE, "utf-8").trim();
-    var parsedPid = Number(pid);
-    if (!Number.isFinite(parsedPid) || !Number.isInteger(parsedPid) || parsedPid <= 0) {
-      return false;
-    }
-    process.kill(parsedPid, 0);
-    return true;
-  } catch { return false; }
-}
-
-var B = DIM + "\\u2502" + R;
-var TITLE = " \\ud83e\\udd9e ClaudeClaw \\ud83e\\udd9e ";
-var PAD = 6;
-var INNER_W = PAD + visibleLen(TITLE) + PAD;
-
-function render(content) {
-  var contentW = visibleLen(content);
-  var w = Math.max(contentW, INNER_W);
-  var titlePad = w - visibleLen(TITLE);
-  var leftPad = Math.floor(titlePad / 2);
-  var rightPad = titlePad - leftPad;
-  var H = DIM + "\\u2500" + R;
-  var header = DIM + "\\u256d" + R + H.repeat(leftPad) + TITLE + H.repeat(rightPad) + DIM + "\\u256e" + R;
-  var footer = DIM + "\\u2570" + R + H.repeat(w) + DIM + "\\u256f" + R;
-  var gap = w - contentW;
-  var padded = gap > 0 ? content + " ".repeat(gap) : content;
-  process.stdout.write(header + "\\n" + B + padded + B + "\\n" + footer);
-}
-
-if (!alive()) {
-  render("        " + RED + "\\u25cb offline" + R);
-  process.exit(0);
-}
-
-try {
-  var state = JSON.parse(readFileSync(STATE_FILE, "utf-8"));
-  var now = Date.now();
-  var info = [];
-
-  if (state.heartbeat) {
-    info.push("\\ud83d\\udc93 " + fmt(state.heartbeat.nextAt - now));
-  }
-
-  var jc = (state.jobs || []).length;
-  info.push("\\ud83d\\udccb " + jc + " job" + (jc !== 1 ? "s" : ""));
-  info.push(GREEN + "\\u25cf live" + R);
-
-  if (state.telegram) {
-    info.push(GREEN + "\\ud83d\\udce1" + R);
-  }
-
-  if (state.discord) {
-    info.push(GREEN + "\\ud83c\\udfae" + R);
-  }
-
-  render(" " + info.join(" " + B + " ") + " ");
-} catch {
-  render(DIM + "         waiting...         " + R);
-}
-`;
+import { PROJECT_CLAUDECLAW_DIR, RUNTIME_DIR, ensureRuntimeOwner } from "../runtime-paths";
+import { acquireRuntimeOperationLock } from "../runtime-operation";
+import { isDeliverySuppressed, latchDeliverySuppression, latchMigrationPending, requireAutomationProfile, resolveSuppressedDeliveryProfile } from "../delivery";
 
 const ALL_DAYS = [0, 1, 2, 3, 4, 5, 6];
 
@@ -176,39 +74,6 @@ function nextAllowedHeartbeatAt(
   }
 
   return candidate;
-}
-
-async function setupStatusline() {
-  await mkdir(CLAUDE_DIR, { recursive: true });
-  await writeFile(STATUSLINE_FILE, STATUSLINE_SCRIPT);
-
-  let settings: Record<string, unknown> = {};
-  try {
-    settings = await Bun.file(CLAUDE_SETTINGS_FILE).json();
-  } catch {
-    // file doesn't exist or isn't valid JSON
-  }
-  settings.statusLine = {
-    type: "command",
-    command: "node .claude/statusline.cjs",
-  };
-  await writeFile(CLAUDE_SETTINGS_FILE, JSON.stringify(settings, null, 2) + "\n");
-}
-
-async function teardownStatusline() {
-  try {
-    const settings = await Bun.file(CLAUDE_SETTINGS_FILE).json();
-    delete settings.statusLine;
-    await writeFile(CLAUDE_SETTINGS_FILE, JSON.stringify(settings, null, 2) + "\n");
-  } catch {
-    // file doesn't exist, nothing to clean up
-  }
-
-  try {
-    await unlink(STATUSLINE_FILE);
-  } catch {
-    // already gone
-  }
 }
 
 // --- Main ---
@@ -286,67 +151,102 @@ export async function start(args: string[] = []) {
     process.exit(1);
   }
 
-  // One-shot mode: explicit prompt without trigger.
-  if (hasPromptFlag && !hasTriggerFlag) {
+  const suppressionRequested = isDeliverySuppressed();
+  await ensureRuntimeOwner(RUNTIME_DIR, process.cwd());
+  const startupLock = await acquireRuntimeOperationLock("start");
+  let startupLockReleased = false;
+  const releaseStartupLock = async () => {
+    if (startupLockReleased) return;
+    startupLockReleased = true;
+    await startupLock.release();
+  };
+
+  let settings!: Settings;
+  let jobs!: Job[];
+  let webEnabled = false;
+  let webPort = 0;
+  let deliverySuppressed = false;
+  let migrationSafetyPending = false;
+  let suppressedDeliveryProfile: string | undefined;
+
+  try {
+    const legacyPidFile = join(PROJECT_CLAUDECLAW_DIR, "daemon.pid");
+    let legacyPid: number | null;
+    try {
+      legacyPid = await readLivePidAt(legacyPidFile);
+    } catch (error) {
+      console.error(`Aborted: cannot safely inspect legacy daemon PID file ${legacyPidFile}.`);
+      throw error;
+    }
+    if (legacyPid !== null) {
+      if (!suppressionRequested) {
+        throw new Error(`Legacy project daemon PID ${legacyPid} is still running. Stop it before starting Codex channels.`);
+      }
+      console.warn(`Legacy project daemon PID ${legacyPid} is still running; suppression mode will keep Codex channels disabled.`);
+    }
+
     const existingPid = await checkExistingDaemon();
     if (existingPid) {
-      console.error(`\x1b[31mAborted: daemon already running in this directory (PID ${existingPid})\x1b[0m`);
-      console.error("Use `claudeclaw send <message> [--telegram] [--discord]` while daemon is running.");
-      process.exit(1);
+      if (hasPromptFlag && !hasTriggerFlag) {
+        throw new Error(
+          `Daemon PID ${existingPid} is already running. Use \`claudeclaw send <message>\` while it is running.`,
+        );
+      }
+      if (!replaceExistingFlag) {
+        throw new Error(`Daemon already running in this directory (PID ${existingPid}). Use --stop first.`);
+      }
+
+      console.log(`Replacing existing daemon (PID ${existingPid})...`);
+      const ownerInspection = await inspectPidAt(getPidPath());
+      if (ownerInspection.status !== "verified-live" || ownerInspection.owner.pid !== existingPid) {
+        throw new Error("Daemon PID ownership changed before replacement; refusing to signal it.");
+      }
+      signalPidOwner(ownerInspection.owner, "SIGTERM");
+
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline && isPidOwnerLive(ownerInspection.owner)) await Bun.sleep(100);
+      if (isPidOwnerLive(ownerInspection.owner)) {
+        throw new Error(`Existing daemon PID ${existingPid} did not stop within 4 seconds.`);
+      }
+      await cleanupPidFile(existingPid);
     }
 
     await initConfig();
-    await loadSettings();
+    settings = await loadSettings();
+    migrationSafetyPending = latchMigrationPending(settings.security.migrationPending);
+    deliverySuppressed = latchDeliverySuppression(suppressionRequested || migrationSafetyPending);
+    if (migrationSafetyPending && !existsSync(join(process.cwd(), "AGENTS.md"))) {
+      throw new Error("Migration validation is pending; a reviewed AGENTS.md must exist before start.");
+    }
+    suppressedDeliveryProfile = resolveSuppressedDeliveryProfile(settings.security.suppressedJobProfile, deliverySuppressed);
+    if (suppressedDeliveryProfile) {
+      requireAutomationProfile(undefined, settings.security.allowedJobProfiles, suppressedDeliveryProfile);
+    }
     await ensureProjectAgentsMd();
-    const result = await runUserMessage("prompt", payload);
-    console.log(result.stdout);
-    if (result.exitCode !== 0) process.exit(result.exitCode);
-    return;
+
+    // One-shot mode: explicit prompt without trigger. Keep the transition lock
+    // until the Codex call finishes so migration cannot run concurrently.
+    if (hasPromptFlag && !hasTriggerFlag) {
+      const result = await runUserMessage("prompt", payload);
+      console.log(result.stdout);
+      if (result.exitCode !== 0) process.exitCode = result.exitCode;
+      return;
+    }
+
+    jobs = await loadJobs();
+    webEnabled = webFlag || webPortFlag !== null || settings.web.enabled;
+    webPort = webPortFlag ?? settings.web.port;
+    await writePidFile();
+  } finally {
+    await releaseStartupLock();
   }
-
-  const existingPid = await checkExistingDaemon();
-  if (existingPid) {
-    if (!replaceExistingFlag) {
-      console.error(`\x1b[31mAborted: daemon already running in this directory (PID ${existingPid})\x1b[0m`);
-      console.error(`Use --stop first, or kill PID ${existingPid} manually.`);
-      process.exit(1);
-    }
-
-    console.log(`Replacing existing daemon (PID ${existingPid})...`);
-    try {
-      process.kill(existingPid, "SIGTERM");
-    } catch {
-      // ignore if process is already dead
-    }
-
-    const deadline = Date.now() + 4000;
-    while (Date.now() < deadline) {
-      try {
-        process.kill(existingPid, 0);
-        await Bun.sleep(100);
-      } catch {
-        break;
-      }
-    }
-
-    await cleanupPidFile();
-  }
-
-  await initConfig();
-  const settings = await loadSettings();
-  await ensureProjectAgentsMd();
-  const jobs = await loadJobs();
-  const webEnabled = webFlag || webPortFlag !== null || settings.web.enabled;
-  const webPort = webPortFlag ?? settings.web.port;
-
-  await writePidFile();
   let web: WebServerHandle | null = null;
-  let discordStopGateway: (() => void) | null = null;
-  let slackStopFn: (() => void) | null = null;
+  let discordStopGateway: (() => Promise<void>) | null = null;
+  let slackStopFn: (() => Promise<void>) | null = null;
 
   // Plugin system — initialize before gateway start
   const pluginManager = new PluginManager(process.cwd());
-  if (Object.keys(settings.plugins).length > 0) {
+  if (!deliverySuppressed && Object.keys(settings.plugins).length > 0) {
     await pluginManager.loadAll(settings.plugins);
     setPluginManager(pluginManager);
   }
@@ -358,8 +258,8 @@ export async function start(args: string[] = []) {
       const { stopPolling } = await import("./telegram");
       await stopPolling();
     }
-    if (discordStopGateway) discordStopGateway();
-    if (slackStopFn) slackStopFn();
+    if (discordStopGateway) await discordStopGateway();
+    if (slackStopFn) await slackStopFn();
     if (web) web.stop();
     await cleanupPidFile();
     process.exit(0);
@@ -374,7 +274,7 @@ export async function start(args: string[] = []) {
     console.log(`    + allowed: ${settings.security.allowedTools.join(", ")}`);
   if (settings.security.disallowedTools.length > 0)
     console.log(`    - blocked: ${settings.security.disallowedTools.join(", ")}`);
-  console.log(`  Heartbeat: ${settings.heartbeat.enabled ? `every ${settings.heartbeat.interval}m` : "disabled"}`);
+  console.log(`  Heartbeat: ${migrationSafetyPending ? "paused (migration pending)" : settings.heartbeat.enabled ? `every ${settings.heartbeat.interval}m` : "disabled"}`);
   console.log(`  Web UI: ${webEnabled ? `http://${settings.web.host}:${webPort}` : "disabled"}`);
   if (debugFlag) console.log("  Debug: enabled");
   console.log(`  Jobs loaded: ${jobs.length}`);
@@ -420,24 +320,38 @@ export async function start(args: string[] = []) {
     }
   }
 
-  await initTelegram(currentSettings.telegram.token, currentSettings.telegram.receiveEnabled);
-  if (!telegramToken) console.log("  Telegram: not configured");
+  if (!deliverySuppressed) {
+    await initTelegram(currentSettings.telegram.token, currentSettings.telegram.receiveEnabled);
+    if (!telegramToken) console.log("  Telegram: not configured");
+  }
 
   // --- Discord ---
   let discordSendToUser: ((userId: string, text: string) => Promise<void>) | null = null;
   let discordToken = "";
+  let discordReceiveEnabled = true;
 
-  async function initDiscord(token: string) {
+  async function initDiscord(token: string, receiveEnabled = true) {
     if (token && token !== discordToken) {
       const { startGateway, sendMessageToUser, stopGateway } = await import("./discord");
-      if (discordToken) stopGateway();
-      startGateway(debugFlag);
+      if (discordToken) await stopGateway();
+      const receiving = receiveEnabled ? await startGateway(debugFlag) : false;
       discordStopGateway = stopGateway;
       discordSendToUser = (userId, text) => sendMessageToUser(token, userId, text);
       discordToken = token;
-      console.log(`[${ts()}] Discord: enabled`);
+      discordReceiveEnabled = receiveEnabled;
+      console.log(`[${ts()}] Discord: enabled${receiving ? "" : " (send-only)"}`);
+    } else if (token && token === discordToken && receiveEnabled !== discordReceiveEnabled) {
+      const { startGateway, stopGateway } = await import("./discord");
+      if (receiveEnabled) {
+        const receiving = await startGateway(debugFlag);
+        console.log(`[${ts()}] Discord: ${receiving ? "receive enabled" : "send-only (receive lease unavailable)"}`);
+      } else {
+        await stopGateway();
+        console.log(`[${ts()}] Discord: receive disabled (send-only)`);
+      }
+      discordReceiveEnabled = receiveEnabled;
     } else if (!token && discordToken) {
-      if (discordStopGateway) discordStopGateway();
+      if (discordStopGateway) await discordStopGateway();
       discordStopGateway = null;
       discordSendToUser = null;
       discordToken = "";
@@ -445,36 +359,46 @@ export async function start(args: string[] = []) {
     }
   }
 
-  await initDiscord(currentSettings.discord.token);
-  if (!discordToken) console.log("  Discord: not configured");
+  if (!deliverySuppressed) {
+    await initDiscord(currentSettings.discord.token, currentSettings.discord.receiveEnabled);
+    if (!discordToken) console.log("  Discord: not configured");
+  }
 
   // --- Slack ---
   let slackSendToUser: ((userId: string, text: string) => Promise<void>) | null = null;
   let slackBotToken = "";
   let slackAppToken = "";
+  let slackReceiveEnabled = true;
 
-  async function initSlack(botToken: string, appToken: string) {
-    if (botToken && appToken && (botToken !== slackBotToken || appToken !== slackAppToken)) {
+  async function initSlack(botToken: string, appToken: string, receiveEnabled = true) {
+    const changed = botToken !== slackBotToken || appToken !== slackAppToken || receiveEnabled !== slackReceiveEnabled;
+    if (botToken && changed) {
       const { startSlack, sendMessageToUser: slackSend, stopSlack } = await import("./slack");
-      if (slackBotToken || slackAppToken) stopSlack();
-      startSlack(debugFlag);
+      if (slackBotToken || slackAppToken) await stopSlack();
+      const receiving = receiveEnabled && appToken ? await startSlack(debugFlag) : false;
       slackStopFn = stopSlack;
       slackSendToUser = (userId, text) => slackSend(botToken, userId, text);
       slackBotToken = botToken;
       slackAppToken = appToken;
-      console.log(`[${ts()}] Slack: enabled`);
-    } else if ((!botToken || !appToken) && (slackBotToken || slackAppToken)) {
-      if (slackStopFn) slackStopFn();
+      slackReceiveEnabled = receiveEnabled;
+      console.log(`[${ts()}] Slack: enabled${receiving ? "" : " (send-only)"}`);
+    } else if (!botToken && (slackBotToken || slackAppToken)) {
+      if (slackStopFn) await slackStopFn();
       slackStopFn = null;
       slackSendToUser = null;
       slackBotToken = "";
       slackAppToken = "";
+      slackReceiveEnabled = receiveEnabled;
       console.log(`[${ts()}] Slack: disabled`);
     }
   }
 
-  await initSlack(currentSettings.slack.botToken, currentSettings.slack.appToken);
-  if (!slackBotToken) console.log("  Slack: not configured");
+  if (!deliverySuppressed) {
+    await initSlack(currentSettings.slack.botToken, currentSettings.slack.appToken, currentSettings.slack.receiveEnabled);
+    if (!slackBotToken) console.log("  Slack: not configured");
+  } else {
+    console.warn(`[${ts()}] Delivery suppression${settings.security.migrationPending ? " (migration pending)" : ""} enabled with profile ${suppressedDeliveryProfile}; channels and plugins are disabled.`);
+  }
 
   // Wire channel senders into plugin runtime so plugins can send messages
   if (pluginManager.hasPlugins) {
@@ -568,6 +492,10 @@ export async function start(args: string[] = []) {
           onChat: async (message, onChunk, onUnblock, onAgentEvent) => {
             const wizardCtx = { iface: "web" as const, scopeId: "default" };
             if (isWizardTrigger(message) || hasActiveWizard(wizardCtx)) {
+              if (migrationSafetyPending) {
+                onChunk("Plugin changes are disabled while migration validation is pending.");
+                return;
+              }
               onChunk(await handleWizardInput(wizardCtx, message));
               return;
             }
@@ -612,8 +540,8 @@ export async function start(args: string[] = []) {
 
   // --- Helpers ---
   function ts() { return new Date().toLocaleTimeString(); }
-
   function forwardToTelegram(label: string, result: { exitCode: number; stdout: string; stderr: string }) {
+    if (deliverySuppressed) return;
     if (!telegramSend || currentSettings.telegram.allowedUserIds.length === 0) return;
     const text = result.exitCode === 0
       ? `${label ? `[${label}]\n` : ""}${result.stdout || "(empty)"}`
@@ -626,6 +554,7 @@ export async function start(args: string[] = []) {
   }
 
   function forwardToDiscord(label: string, result: { exitCode: number; stdout: string; stderr: string }) {
+    if (deliverySuppressed) return;
     if (!discordSendToUser || currentSettings.discord.allowedUserIds.length === 0) return;
     const text = result.exitCode === 0
       ? `${label ? `[${label}]\n` : ""}${result.stdout || "(empty)"}`
@@ -638,6 +567,7 @@ export async function start(args: string[] = []) {
   }
 
   function forwardToSlack(label: string, result: { exitCode: number; stdout: string; stderr: string }) {
+    if (deliverySuppressed) return;
     if (!slackSendToUser || currentSettings.slack.allowedUserIds.length === 0) return;
     const text = result.exitCode === 0
       ? `${label ? `[${label}]\n` : ""}${result.stdout || "(empty)"}`
@@ -654,8 +584,21 @@ export async function start(args: string[] = []) {
     if (heartbeatTimer) clearTimeout(heartbeatTimer);
     heartbeatTimer = null;
 
-    if (!currentSettings.heartbeat.enabled) {
+    if (migrationSafetyPending || !currentSettings.heartbeat.enabled) {
       nextHeartbeatAt = 0;
+      return;
+    }
+
+    let heartbeatProfile: string;
+    try {
+      heartbeatProfile = requireAutomationProfile(
+        currentSettings.heartbeat.profile,
+        currentSettings.security.allowedJobProfiles,
+        suppressedDeliveryProfile,
+      );
+    } catch (error) {
+      nextHeartbeatAt = 0;
+      console.error(`[${ts()}] Heartbeat blocked: ${error instanceof Error ? error.message : error}`);
       return;
     }
 
@@ -702,7 +645,7 @@ export async function start(args: string[] = []) {
             .join("\n\n");
           if (!mergedPrompt) return null;
           const clock = buildClockPromptPrefix(new Date(), currentSettings.timezoneOffsetMinutes);
-          return run("heartbeat", `${clock}\n${mergedPrompt}`);
+          return run("heartbeat", `${clock}\n${mergedPrompt}`, undefined, undefined, undefined, undefined, "heartbeat", undefined, undefined, heartbeatProfile);
         })
         .then((r) => {
           if (!r) return;
@@ -741,25 +684,32 @@ export async function start(args: string[] = []) {
     if (triggerResult.exitCode !== 0) {
       console.error(`[${ts()}] Startup trigger failed (exit ${triggerResult.exitCode}). Daemon will continue running.`);
     }
-  } else {
+  } else if (!migrationSafetyPending) {
     // Bootstrap the session first so system prompt is initial context
     // and session.json is created immediately.
     await bootstrap();
+  } else {
+    console.log(`[${ts()}] Automatic bootstrap paused while migration validation is pending; use a manual local web prompt.`);
   }
 
-  if (currentSettings.heartbeat.enabled) scheduleHeartbeat();
+  if (!migrationSafetyPending && currentSettings.heartbeat.enabled) scheduleHeartbeat();
 
   // --- Hot-reload loop (every 30s) ---
   setInterval(async () => {
     try {
       const newSettings = await reloadSettings();
       const newJobs = await loadJobs();
+      const migrationWasPending = migrationSafetyPending;
+      migrationSafetyPending = latchMigrationPending(newSettings.security.migrationPending);
 
       // Detect heartbeat config changes
       const hbChanged =
+        migrationWasPending !== migrationSafetyPending ||
         newSettings.heartbeat.enabled !== currentSettings.heartbeat.enabled ||
         newSettings.heartbeat.interval !== currentSettings.heartbeat.interval ||
         newSettings.heartbeat.prompt !== currentSettings.heartbeat.prompt ||
+        newSettings.heartbeat.profile !== currentSettings.heartbeat.profile ||
+        newSettings.security.allowedJobProfiles.join("\0") !== currentSettings.security.allowedJobProfiles.join("\0") ||
         newSettings.timezoneOffsetMinutes !== currentSettings.timezoneOffsetMinutes ||
         newSettings.timezone !== currentSettings.timezone ||
         JSON.stringify(newSettings.heartbeat.excludeWindows) !== JSON.stringify(currentSettings.heartbeat.excludeWindows);
@@ -795,14 +745,25 @@ export async function start(args: string[] = []) {
       }
       currentJobs = newJobs;
 
+      const suppressionWasActive = deliverySuppressed;
+      deliverySuppressed = latchDeliverySuppression(migrationSafetyPending);
+      if (!suppressionWasActive && deliverySuppressed) {
+        await initTelegram("", false);
+        await initDiscord("", false);
+        await initSlack("", "", false);
+        await pluginManager.stopServices();
+        setPluginManager(null);
+        console.warn(`[${ts()}] Delivery suppression enabled; channels and plugins are disabled until restart.`);
+      }
+
       // Telegram changes
-      await initTelegram(newSettings.telegram.token, newSettings.telegram.receiveEnabled);
+      if (!deliverySuppressed) await initTelegram(newSettings.telegram.token, newSettings.telegram.receiveEnabled);
 
       // Discord changes
-      await initDiscord(newSettings.discord.token);
+      if (!deliverySuppressed) await initDiscord(newSettings.discord.token, newSettings.discord.receiveEnabled);
 
       // Slack changes
-      await initSlack(newSettings.slack.botToken, newSettings.slack.appToken);
+      if (!deliverySuppressed) await initSlack(newSettings.slack.botToken, newSettings.slack.appToken, newSettings.slack.receiveEnabled);
     } catch (err) {
       console.error(`[${ts()}] Hot-reload error:`, err);
     }
@@ -812,7 +773,7 @@ export async function start(args: string[] = []) {
   function updateState() {
     const now = new Date();
     const state: StateData = {
-      heartbeat: currentSettings.heartbeat.enabled
+      heartbeat: !migrationSafetyPending && currentSettings.heartbeat.enabled
         ? { nextAt: nextHeartbeatAt }
         : undefined,
       jobs: currentJobs.map((job) => {
@@ -820,7 +781,9 @@ export async function start(args: string[] = []) {
         const retryState = jobRetryState.get(job.name);
         return {
           name: job.name,
-          nextAt: nextCronMatch(job.schedule, now, currentSettings.timezoneOffsetMinutes).getTime(),
+          nextAt: migrationSafetyPending
+            ? 0
+            : nextCronMatch(job.schedule, now, currentSettings.timezoneOffsetMinutes).getTime(),
           ...(last ? { lastResult: last.result, lastRanAt: last.ranAt } : {}),
           ...(retryState ? { failCount: retryState.failCount, retryAt: retryState.retryAt } : {}),
         };
@@ -848,6 +811,23 @@ export async function start(args: string[] = []) {
   updateState();
 
   function runJob(job: (typeof currentJobs)[0]) {
+    if (migrationSafetyPending) {
+      console.warn(`[${ts()}] Job ${job.name} paused: migration validation is pending until restart.`);
+      jobLastResult.set(job.name, { result: "skipped", ranAt: Date.now() });
+      return;
+    }
+    let jobProfile: string;
+    try {
+      jobProfile = requireAutomationProfile(
+        job.profile,
+        currentSettings.security.allowedJobProfiles,
+        suppressedDeliveryProfile,
+      );
+    } catch (error) {
+      console.error(`[${ts()}] Job ${job.name} blocked: ${error instanceof Error ? error.message : error}`);
+      jobLastResult.set(job.name, { result: "error", ranAt: Date.now() });
+      return;
+    }
     const timeoutMs = job.timeoutSeconds ? job.timeoutSeconds * 1000 : undefined;
     snapshotJobFrontmatter(job.name)
       .then((restoreFrontmatter) =>
@@ -861,7 +841,10 @@ export async function start(args: string[] = []) {
               job.model,
               timeoutMs,
               job.agent,
-              "job"
+              "job",
+              undefined,
+              undefined,
+              jobProfile,
             );
           })
           .then(async (r) => {
@@ -908,6 +891,10 @@ export async function start(args: string[] = []) {
 
   setInterval(() => {
     const now = new Date();
+    if (migrationSafetyPending) {
+      updateState();
+      return;
+    }
     if (!isRateLimited()) {
       for (const job of currentJobs) {
         // Fire pending retries before checking the cron schedule.

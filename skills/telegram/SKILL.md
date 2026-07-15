@@ -5,7 +5,7 @@ description: Inspect or configure ClaudeClaw Telegram integration and polling ow
 
 # ClaudeClaw Telegram
 
-Inspect .claude/claudeclaw/settings.json, state.json, and the daemon logs in the current project.
+Inspect project settings at .claude/claudeclaw/settings.json. Use the status workflow and resolved runtime logs for live state; do not read legacy project-local state files.
 
 - Report whether a token is configured without revealing it.
 - Report allowed user IDs, receiveEnabled, and whether the daemon is running.

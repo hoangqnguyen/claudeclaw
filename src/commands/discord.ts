@@ -1,9 +1,9 @@
-import { ensureProjectAgentsMd, run, runUserMessage, compactCurrentSession, compactCurrentThreadSession, agentDirKey } from "../runner";
+import { ensureProjectAgentsMd, run, runUserMessage, runIsolatedClassifier, compactCurrentSession, compactCurrentThreadSession, agentDirKey } from "../runner";
 import { wrapUntrusted } from "../prompt-safety";
 import { isAllowed } from "../allowlist";
 import { extractErrorDetail } from "../messaging";
 import { loadPendingResume } from "../pending-resume";
-import { getSettings, loadSettings, DEFAULT_IMAGE_OUTPUT_ROOT } from "../config";
+import { getSettings, initConfig, loadSettings, DEFAULT_IMAGE_OUTPUT_ROOT } from "../config";
 import { resetSession, resetFallbackSession, peekSession } from "../sessions";
 import { listThreadSessions, removeThreadSession, peekThreadSession } from "../sessionManager";
 import { readFile } from "node:fs/promises";
@@ -13,6 +13,9 @@ import { transcribeAudioToText } from "../whisper";
 import { resolveSkillPrompt } from "../skills";
 import { mkdir } from "node:fs/promises";
 import { extname, join, basename, sep } from "node:path";
+import { INBOX_DIR } from "../runtime-paths";
+import { isDeliverySuppressed } from "../delivery";
+import { acquireReceiveLease, isActiveReceiveGeneration } from "../receive-lease";
 import { isWizardTrigger, hasActiveWizard, handleWizardInput } from "./plugin-wizard";
 
 // --- Discord API constants ---
@@ -126,6 +129,10 @@ let resumeGatewayUrl: string | null = null;
 let heartbeatAcked = true;
 let running = true;
 let discordDebug = false;
+let receiveLeaseRelease: (() => Promise<void>) | null = null;
+let gatewayGeneration = 0;
+let gatewayReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let invalidSessionTimer: ReturnType<typeof setTimeout> | null = null;
 
 // Bot identity (populated from READY)
 let botUserId: string | null = null;
@@ -171,6 +178,7 @@ async function discordApi<T>(
   body?: unknown,
   attempt = 0,
 ): Promise<T> {
+  if (isDeliverySuppressed()) throw new Error("Delivery is suppressed; Discord API access is disabled");
   const res = await fetch(`${DISCORD_API}${endpoint}`, {
     method,
     headers: {
@@ -261,6 +269,7 @@ async function sendReaction(
   messageId: string,
   emoji: string,
 ): Promise<void> {
+  if (isDeliverySuppressed()) throw new Error("Delivery is suppressed; Discord delivery is disabled");
   const encoded = encodeURIComponent(emoji);
   await fetch(
     `${DISCORD_API}/channels/${channelId}/messages/${messageId}/reactions/${encoded}/@me`,
@@ -348,6 +357,7 @@ async function uploadImageMessage(
   imagePaths: string[],
   attempt = 0,
 ): Promise<void> {
+  if (isDeliverySuppressed()) throw new Error("Delivery is suppressed; Discord delivery is disabled");
   const form = new FormData();
   form.append("payload_json", JSON.stringify({ content: text }));
   for (let i = 0; i < imagePaths.length; i++) {
@@ -494,24 +504,14 @@ Rules:
 - Return ONLY valid JSON or the word null. No explanation.`;
 
   try {
-    const { execFileSync } = await import("node:child_process");
     const input = `${systemPrompt}\n\n---\nUser message: ${text}`;
-    const env = { ...process.env };
-    delete env.CODEX_THREAD_ID;
-    delete env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE;
-    const result = execFileSync("codex", [
-      "exec",
-      "--ephemeral",
-      "--sandbox", "read-only",
-      "--color", "never",
-      "--skip-git-repo-check",
-      "--model", "gpt-5.4-mini",
-      "-",
-    ], { input, encoding: "utf-8", timeout: 15000, env }).trim();
+    const result = await runIsolatedClassifier(input);
+    if (result.exitCode !== 0) return null;
+    const output = result.stdout.trim();
 
-    if (!result || result === "null") return null;
+    if (!output || output === "null") return null;
     // Extract JSON from response (in case there's extra text)
-    const jsonMatch = result.match(/\{[\s\S]*\}/);
+    const jsonMatch = output.match(/\{[\s\S]*\}/);
     if (!jsonMatch) return null;
     return JSON.parse(jsonMatch[0]) as ThreadIntent;
   } catch (err) {
@@ -542,7 +542,7 @@ async function downloadDiscordAttachment(
   attachment: DiscordAttachment,
   type: "image" | "voice",
 ): Promise<string | null> {
-  const dir = join(process.cwd(), ".claude", "claudeclaw", "inbox", "discord");
+    const dir = join(INBOX_DIR, "discord");
   await mkdir(dir, { recursive: true });
 
   const response = await fetch(attachment.url);
@@ -606,6 +606,7 @@ async function respondToInteraction(
   interaction: DiscordInteraction,
   data: { content: string; flags?: number; components?: unknown[] },
 ): Promise<void> {
+  if (isDeliverySuppressed()) throw new Error("Delivery is suppressed; Discord delivery is disabled");
   await fetch(
     `${DISCORD_API}/interactions/${interaction.id}/${interaction.token}/callback`,
     {
@@ -1147,6 +1148,7 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
       const result = isGuildCmd
         ? await compactCurrentThreadSession(compactChannelId!, compactThreadInfo?.agentName)
         : await compactCurrentSession();
+      if (isDeliverySuppressed()) throw new Error("Delivery is suppressed; Discord delivery is disabled");
       await fetch(
         `${DISCORD_API}/webhooks/${applicationId}/${interaction.token}/messages/@original`,
         {
@@ -1346,14 +1348,16 @@ function sendHeartbeat(): void {
   heartbeatAcked = false;
 }
 
-function startHeartbeat(): void {
+function startHeartbeat(generation: number, socket: WebSocket): void {
   stopHeartbeat();
   // First heartbeat with jitter per Discord spec
   heartbeatJitterTimer = setTimeout(() => {
     heartbeatJitterTimer = null;
+    if (!isActiveReceiveGeneration(running, gatewayGeneration, generation) || ws !== socket) return;
     sendHeartbeat();
   }, Math.random() * heartbeatIntervalMs);
   heartbeatTimer = setInterval(() => {
+    if (!isActiveReceiveGeneration(running, gatewayGeneration, generation) || ws !== socket) return;
     if (!heartbeatAcked) {
       debugLog("Heartbeat not acked, reconnecting");
       ws?.close(4000, "Heartbeat timeout");
@@ -1542,13 +1546,19 @@ function handleDispatch(token: string, eventName: string, data: any): void {
   }
 }
 
-function handleGatewayPayload(token: string, payload: GatewayPayload): void {
+function handleGatewayPayload(
+  token: string,
+  payload: GatewayPayload,
+  generation: number,
+  socket: WebSocket,
+): void {
+  if (!isActiveReceiveGeneration(running, gatewayGeneration, generation) || ws !== socket) return;
   if (payload.s !== null) lastSequence = payload.s;
 
   switch (payload.op) {
     case GatewayOp.HELLO:
       heartbeatIntervalMs = payload.d.heartbeat_interval;
-      startHeartbeat();
+      startHeartbeat(generation, socket);
       if (gatewaySessionId && lastSequence !== null) {
         sendResume(token);
       } else {
@@ -1574,7 +1584,13 @@ function handleGatewayPayload(token: string, payload: GatewayPayload): void {
       const resumable = payload.d;
       console.log(`[Discord][GW] op=INVALID_SESSION resumable=${resumable}`);
       if (resumable && gatewaySessionId) {
-        setTimeout(() => sendResume(token), 1000 + Math.random() * 4000);
+        if (invalidSessionTimer) clearTimeout(invalidSessionTimer);
+        invalidSessionTimer = setTimeout(() => {
+          invalidSessionTimer = null;
+          if (isActiveReceiveGeneration(running, gatewayGeneration, generation) && ws === socket) {
+            sendResume(token);
+          }
+        }, 1000 + Math.random() * 4000);
       } else {
         // Close the ws so onclose opens a fresh connection and sends IDENTIFY from scratch.
         // Sending IDENTIFY on the same ws that just failed RESUME causes Discord to not
@@ -1592,29 +1608,49 @@ function handleGatewayPayload(token: string, payload: GatewayPayload): void {
   }
 }
 
-function connectGateway(token: string, url?: string): void {
+function scheduleGatewayReconnect(token: string, url: string | undefined, generation: number, delay: number): void {
+  if (!isActiveReceiveGeneration(running, gatewayGeneration, generation)) return;
+  if (gatewayReconnectTimer) clearTimeout(gatewayReconnectTimer);
+  gatewayReconnectTimer = setTimeout(() => {
+    gatewayReconnectTimer = null;
+    if (isActiveReceiveGeneration(running, gatewayGeneration, generation)) {
+      connectGateway(token, url, generation);
+    }
+  }, delay);
+}
+
+function connectGateway(token: string, url: string | undefined, generation: number): void {
+  if (!isActiveReceiveGeneration(running, gatewayGeneration, generation)) return;
+  if (invalidSessionTimer) {
+    clearTimeout(invalidSessionTimer);
+    invalidSessionTimer = null;
+  }
   const gatewayUrl = url || GATEWAY_URL;
   debugLog(`Connecting to gateway: ${gatewayUrl}`);
 
-  ws = new WebSocket(gatewayUrl);
+  const socket = new WebSocket(gatewayUrl);
+  ws = socket;
 
-  ws.onopen = () => {
+  socket.onopen = () => {
+    if (!isActiveReceiveGeneration(running, gatewayGeneration, generation) || ws !== socket) return;
     debugLog("Gateway WebSocket opened");
   };
 
-  ws.onmessage = (event) => {
+  socket.onmessage = (event) => {
+    if (!isActiveReceiveGeneration(running, gatewayGeneration, generation) || ws !== socket) return;
     try {
       const payload = JSON.parse(String(event.data)) as GatewayPayload;
-      handleGatewayPayload(token, payload);
+      handleGatewayPayload(token, payload, generation, socket);
     } catch (err) {
       console.error(`[Discord] Failed to parse gateway payload: ${err}`);
     }
   };
 
-  ws.onclose = (event) => {
+  socket.onclose = (event) => {
+    if (!isActiveReceiveGeneration(running, gatewayGeneration, generation) || ws !== socket) return;
     debugLog(`Gateway closed: code=${event.code} reason=${event.reason}`);
+    ws = null;
     stopHeartbeat();
-    if (!running) return;
 
     // Fatal close codes — do not reconnect
     if (FATAL_CLOSE_CODES.has(event.code)) {
@@ -1626,17 +1662,17 @@ function connectGateway(token: string, url?: string): void {
     const canResume = gatewaySessionId && lastSequence !== null;
     if (canResume) {
       debugLog("Attempting resume...");
-      setTimeout(() => connectGateway(token, resumeGatewayUrl || undefined), 1000 + Math.random() * 2000);
+      scheduleGatewayReconnect(token, resumeGatewayUrl || undefined, generation, 1000 + Math.random() * 2000);
     } else {
       // Full reconnect
       gatewaySessionId = null;
       lastSequence = null;
       resumeGatewayUrl = null;
-      setTimeout(() => connectGateway(token), 3000 + Math.random() * 4000);
+      scheduleGatewayReconnect(token, undefined, generation, 3000 + Math.random() * 4000);
     }
   };
 
-  ws.onerror = () => {
+  socket.onerror = () => {
     // onclose will fire after onerror, reconnection handled there
   };
 }
@@ -1647,8 +1683,17 @@ function connectGateway(token: string, url?: string): void {
 export { sendMessage, sendMessageToUser };
 
 /** Stop gateway connection and clear runtime state (used for token rotation/hot reload). */
-export function stopGateway(): void {
+export async function stopGateway(): Promise<void> {
   running = false;
+  gatewayGeneration++;
+  if (gatewayReconnectTimer) {
+    clearTimeout(gatewayReconnectTimer);
+    gatewayReconnectTimer = null;
+  }
+  if (invalidSessionTimer) {
+    clearTimeout(invalidSessionTimer);
+    invalidSessionTimer = null;
+  }
   stopHeartbeat();
   if (ws) {
     try {
@@ -1659,20 +1704,43 @@ export function stopGateway(): void {
     ws = null;
   }
   resetGatewayState();
+  const release = receiveLeaseRelease;
+  receiveLeaseRelease = null;
+  if (release) await release();
 }
 
 process.on("SIGTERM", () => {
-  stopGateway();
+  void stopGateway();
 });
 process.on("SIGINT", () => {
-  stopGateway();
+  void stopGateway();
 });
 
 /** Start gateway connection in-process (called by start.ts when token is configured) */
-export function startGateway(debug = false): void {
+export async function startGateway(debug = false): Promise<boolean> {
+  if (isDeliverySuppressed()) throw new Error("Delivery is suppressed; Discord gateway is disabled");
   discordDebug = debug;
   const config = getSettings().discord;
-  if (ws) stopGateway();
+  if (ws || receiveLeaseRelease) await stopGateway();
+  const generation = ++gatewayGeneration;
+  running = false;
+  if (!config.receiveEnabled) {
+    return false;
+  }
+
+  const lease = await acquireReceiveLease("discord", config.token);
+  if (gatewayGeneration !== generation) {
+    if (lease.ok) await lease.release();
+    return false;
+  }
+  if (lease.ok === false) {
+    const holder = lease.owner ? `PID ${lease.owner.pid} in ${lease.owner.projectPath}` : "another instance";
+    console.error(`[Discord] Receive disabled: ${holder} already owns this bot token.`);
+    console.error("[Discord] Sending remains available. Use a unique bot token if both instances must receive messages.");
+    running = false;
+    return false;
+  }
+  receiveLeaseRelease = lease.release;
   running = true;
   console.log("Discord bot started (gateway)");
   console.log(`  Allowed users: ${config.allowedUserIds.length === 0 ? "none (deny all)" : config.allowedUserIds.join(", ")}`);
@@ -1684,17 +1752,23 @@ export function startGateway(debug = false): void {
   }
   if (discordDebug) console.log("  Debug: enabled");
 
-  (async () => {
+  try {
     await ensureProjectAgentsMd();
-    connectGateway(config.token);
-  })().catch((err) => {
-    console.error(`[Discord] Fatal: ${err}`);
-  });
+    if (!isActiveReceiveGeneration(running, gatewayGeneration, generation)) return false;
+    connectGateway(config.token, undefined, generation);
+    return true;
+  } catch (error) {
+    if (gatewayGeneration === generation) await stopGateway();
+    throw error;
+  }
 }
 
 /** Standalone entry point (bun run src/index.ts discord) */
 export async function discord() {
-  await loadSettings();
+  if (isDeliverySuppressed()) throw new Error("Delivery is suppressed; Discord is disabled");
+  await initConfig();
+  const settings = await loadSettings();
+  if (settings.security.migrationPending) throw new Error("Migration validation is pending; Discord is disabled");
   await ensureProjectAgentsMd();
   const config = getSettings().discord;
 
@@ -1703,11 +1777,11 @@ export async function discord() {
     process.exit(1);
   }
 
-  console.log("Discord bot started (gateway, standalone)");
-  console.log(`  Allowed users: ${config.allowedUserIds.length === 0 ? "none (deny all)" : config.allowedUserIds.join(", ")}`);
-  if (discordDebug) console.log("  Debug: enabled");
-
-  connectGateway(config.token);
+  const receiving = await startGateway(true);
+  if (!receiving) {
+    console.log("Discord is configured send-only; no gateway was opened.");
+    return;
+  }
   // Keep process alive
   await new Promise(() => {});
 }

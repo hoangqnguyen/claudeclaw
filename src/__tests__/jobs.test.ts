@@ -161,10 +161,21 @@ describe("sessions — agent-scoped paths", () => {
     expect(src).toContain("markCompactWarned(agentName?: string)");
   });
 
-  test("agent sessions stored outside .claude/", async () => {
+  test("agent sessions use isolated runtime state", async () => {
     const src = await Bun.file(join(import.meta.dir, "../sessions.ts")).text();
-    // Verify path uses getAgentsDir() (project root) not HEARTBEAT_DIR (.claude/...)
-    expect(src).toContain('join(getAgentsDir(), agentName, "session.json")');
+    expect(src).toContain('join(RUNTIME_DIR, "agents", encodeURIComponent(agentName), "session.json")');
+  });
+
+  test("parses an allowlisted Codex profile name", async () => {
+    await writeFile(join(LEGACY_JOBS_DIR, "profiled.md"), jobMd('"0 8 * * *"', "Read only", "profile: neuvis-read"));
+    const jobs = await loadJobsInSandbox();
+    expect(jobs.find((job) => job.name === "profiled")?.profile).toBe("neuvis-read");
+  });
+
+  test("leaves missing profiles undefined so the scheduler can block them", async () => {
+    await writeFile(join(LEGACY_JOBS_DIR, "unprofiled.md"), jobMd('"0 8 * * *"', "Blocked until reviewed"));
+    const jobs = await loadJobsInSandbox();
+    expect(jobs.find((job) => job.name === "unprofiled")?.profile).toBeUndefined();
   });
 
   test("fallback sessions can be scoped by thread id", async () => {
@@ -172,7 +183,7 @@ describe("sessions — agent-scoped paths", () => {
     const runnerSrc = await Bun.file(join(import.meta.dir, "../runner.ts")).text();
     const discordSrc = await Bun.file(join(import.meta.dir, "../commands/discord.ts")).text();
 
-    expect(sessionsSrc).toContain('join(HEARTBEAT_DIR, "fallback-sessions", `${encodeURIComponent(threadId)}.json`)');
+    expect(sessionsSrc).toContain('join(RUNTIME_DIR, "fallback-sessions", `${encodeURIComponent(threadId)}.json`)');
     expect(sessionsSrc).toMatch(/getFallbackSession\(\r?\n\s+agentName\?: string,\r?\n\s+threadId\?: string/);
     expect(runnerSrc).toContain("getFallbackSession(agentName, threadId)");
     expect(runnerSrc).toContain("createFallbackSession(exec.sessionId, agentName, threadId)");

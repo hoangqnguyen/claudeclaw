@@ -1,8 +1,12 @@
 import { runUserMessage, ensureProjectAgentsMd } from "../runner";
 import { getSession } from "../sessions";
 import { loadSettings, initConfig } from "../config";
+import { isDeliverySuppressed } from "../delivery";
 
 export async function send(args: string[]) {
+  if (isDeliverySuppressed()) {
+    throw new Error("Delivery is suppressed; the send command is disabled");
+  }
   const telegramFlag = args.includes("--telegram");
   const discordFlag = args.includes("--discord");
   const message = args.filter((a) => a !== "--telegram" && a !== "--discord").join(" ");
@@ -13,7 +17,10 @@ export async function send(args: string[]) {
   }
 
   await initConfig();
-  await loadSettings();
+  const loadedSettings = await loadSettings();
+  if (loadedSettings.security.migrationPending) {
+    throw new Error("Migration validation is pending; the send command is disabled");
+  }
   await ensureProjectAgentsMd();
 
   const session = await getSession();

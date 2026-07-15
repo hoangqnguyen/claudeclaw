@@ -1,7 +1,7 @@
 import { join } from "path";
+import { RUNTIME_DIR } from "./runtime-paths";
 
-const HEARTBEAT_DIR = join(process.cwd(), ".claude", "claudeclaw");
-const SESSIONS_FILE = join(HEARTBEAT_DIR, "sessions.json");
+const SESSIONS_FILE = join(RUNTIME_DIR, "sessions.json");
 
 export interface ThreadSession {
   sessionId: string;

@@ -9,6 +9,7 @@ import { readLogs } from "./services/logs";
 import { listSessions, readSessionMessages, listAgents } from "./services/sessions";
 import { getSessionUsage } from "./services/usage";
 import { runUserMessage } from "../runner";
+import { isDeliverySuppressedForSecurity, isMigrationSafetyPending } from "../delivery";
 import { tmpdir } from "os";
 import { randomUUID } from "crypto";
 
@@ -74,6 +75,12 @@ export function startWebUi(opts: StartWebUiOptions): WebServerHandle {
             headers: { "Content-Type": "application/json" },
           });
         }
+      }
+
+      const migrationReadOnly = isMigrationSafetyPending(opts.getSnapshot().settings.security);
+      const manualPromptRoute = url.pathname === "/api/chat" || url.pathname === "/api/inject";
+      if (migrationReadOnly && (req.method === "POST" || req.method === "DELETE") && !manualPromptRoute) {
+        return json({ ok: false, error: "migration validation is pending; project settings and jobs are read-only until restart" }, 409);
       }
 
       if (url.pathname === "/api/state") {
@@ -245,8 +252,9 @@ export function startWebUi(opts: StartWebUiOptions): WebServerHandle {
           if (!message) return json({ ok: false, error: "message is required" }, 400);
           const result = await runUserMessage("inject", message);
           const text = result.stdout.trim();
-          const { telegram } = opts.getSnapshot().settings;
-          if (text && telegram.token && telegram.allowedUserIds.length > 0) {
+          const settings = opts.getSnapshot().settings;
+          const { telegram } = settings;
+          if (!isDeliverySuppressedForSecurity(settings.security) && text && telegram.token && telegram.allowedUserIds.length > 0) {
             const chatId = telegram.allowedUserIds[0];
             fetch(`https://api.telegram.org/bot${telegram.token}/sendMessage`, {
               method: "POST",

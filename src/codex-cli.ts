@@ -5,6 +5,7 @@ export interface CodexInvocationOptions {
   model?: string;
   securityArgs?: string[];
   reasoningEffort?: ReasoningEffort;
+  profile?: string;
 }
 
 export interface ParsedCodexEvent {
@@ -19,6 +20,7 @@ export interface ParsedCodexEvent {
 export function buildCodexArgs(options: CodexInvocationOptions = {}): string[] {
   const args = [
     "codex",
+    ...(options.profile?.trim() ? ["-p", options.profile.trim()] : []),
     ...(options.reasoningEffort ? ["-c", `model_reasoning_effort=\"${options.reasoningEffort}\"`] : []),
     "exec",
     "--color", "never",

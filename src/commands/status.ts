@@ -1,13 +1,13 @@
 import { join } from "path";
-import { readdir, readFile } from "fs/promises";
-import { homedir } from "os";
+import { readdir } from "fs/promises";
+import { existsSync } from "fs";
 import { getJobsDir, getAgentsDir, loadSettings } from "../config";
+import { RUNTIME_DIR, SETTINGS_FILE, assertDefaultRuntimeOwner, assertRuntimeOwner, getLocalProjectsRoot } from "../runtime-paths";
+import { readLivePidAt } from "../pid";
 
-const CLAUDE_DIR = join(process.cwd(), ".claude");
-const HEARTBEAT_DIR = join(CLAUDE_DIR, "claudeclaw");
+const HEARTBEAT_DIR = RUNTIME_DIR;
 const PID_FILE = join(HEARTBEAT_DIR, "daemon.pid");
 const STATE_FILE = join(HEARTBEAT_DIR, "state.json");
-const SETTINGS_FILE = join(HEARTBEAT_DIR, "settings.json");
 
 function formatCountdown(ms: number): string {
   if (ms <= 0) return "now!";
@@ -19,31 +19,34 @@ function formatCountdown(ms: number): string {
   return "<1m";
 }
 
-function decodePath(encoded: string): string {
-  return "/" + encoded.slice(1).replace(/-/g, "/");
-}
+async function findAllDaemons(): Promise<{ path: string; pid: number }[]> {
+  const projectsDir = getLocalProjectsRoot();
+  const results: { path: string; pid: number }[] = [];
 
-async function findAllDaemons(): Promise<{ path: string; pid: string }[]> {
-  const projectsDir = join(homedir(), ".claude", "projects");
-  const results: { path: string; pid: string }[] = [];
-
-  let dirs: string[];
+  let dirs: Array<{ name: string; isDirectory(): boolean }>;
   try {
-    dirs = await readdir(projectsDir);
+    dirs = await readdir(projectsDir, { withFileTypes: true });
   } catch {
     return results;
   }
 
   for (const dir of dirs) {
-    const candidatePath = decodePath(dir);
-    const pidFile = join(candidatePath, ".claude", "claudeclaw", "daemon.pid");
+    if (!dir.isDirectory()) continue;
+    const runtimeDir = join(projectsDir, dir.name);
+    const pidFile = join(runtimeDir, "daemon.pid");
+
+    let owner;
+    try {
+      owner = await assertDefaultRuntimeOwner(runtimeDir);
+    } catch {
+      continue;
+    }
 
     try {
-      const pid = (await readFile(pidFile, "utf-8")).trim();
-      process.kill(Number(pid), 0);
-      results.push({ path: candidatePath, pid });
+      const pid = await readLivePidAt(pidFile);
+      if (pid !== null) results.push({ path: owner.projectRoot, pid });
     } catch {
-      // no pid file or process dead
+      console.warn(`Skipped unreadable daemon state: ${runtimeDir}`);
     }
   }
 
@@ -65,17 +68,14 @@ async function showAll(): Promise<void> {
 }
 
 async function showStatus(): Promise<boolean> {
-  let daemonRunning = false;
-  let pid = "";
-  try {
-    pid = (await Bun.file(PID_FILE).text()).trim();
-    process.kill(Number(pid), 0);
-    daemonRunning = true;
-  } catch {
-    // not running or no pid file
+  if (!existsSync(RUNTIME_DIR)) {
+    console.log(`\x1b[31m○ Daemon is not running\x1b[0m`);
+    return false;
   }
+  await assertRuntimeOwner();
+  const pid = await readLivePidAt(PID_FILE);
 
-  if (!daemonRunning) {
+  if (pid === null) {
     console.log(`\x1b[31m○ Daemon is not running\x1b[0m`);
     return false;
   }

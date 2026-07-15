@@ -5,7 +5,8 @@ import { peekSession, backupSession, resetSession } from "./sessions";
 import type { GlobalSession } from "./sessions";
 
 const SUMMARY_TIMEOUT_MS = 60_000;
-import type { SessionConfig } from "./config";
+import { getSettings, type SessionConfig } from "./config";
+import { deliverySuppressionSecurityArgs, isDeliverySuppressedForSecurity, isMigrationSafetyPending, requireAutomationProfile, resolveSuppressedDeliveryProfile } from "./delivery";
 
 const PROMPTS_DIR = join(import.meta.dir, "..", "prompts");
 const SUMMARY_PROMPT_FILE = join(PROMPTS_DIR, "SUMMARY.md");
@@ -36,6 +37,10 @@ export function needsRotation(session: GlobalSession, config: SessionConfig): bo
 
 /** Rotate the global session. Returns the freshly-written summary content, or null if summary generation was skipped, timed out, or failed. */
 export async function rotateSession(config: SessionConfig): Promise<string | null> {
+  if (isMigrationSafetyPending(getSettings().security)) {
+    console.warn(`[${new Date().toLocaleTimeString()}] Session rotation paused while migration validation is pending.`);
+    return null;
+  }
   const session = await peekSession();
   if (!session) return null;
 
@@ -74,12 +79,24 @@ async function generateSummary(sessionId: string, summaryPath: string): Promise<
     summaryPrompt = "Generate a brief session summary in markdown. Include: key decisions, unfinished tasks, important context for the next session. Max 500 words.";
   }
 
+  const security = getSettings().security;
+  const suppressed = isDeliverySuppressedForSecurity(security);
+  if (suppressed && security.level === "unrestricted") {
+    throw new Error("Delivery suppression refuses security.level=unrestricted");
+  }
+  const suppressedProfile = resolveSuppressedDeliveryProfile(security.suppressedJobProfile, suppressed);
+  const profile = suppressedProfile
+    ? requireAutomationProfile(undefined, security.allowedJobProfiles, suppressedProfile)
+    : undefined;
+  const securityArgs = suppressed ? deliverySuppressionSecurityArgs() : ["--sandbox", "read-only"];
+
   const proc = Bun.spawn(
     [
-      "codex", "exec", "resume",
-      "--sandbox", "read-only",
+      "codex", ...(profile ? ["-p", profile] : []), "exec",
       "--color", "never",
       "--skip-git-repo-check",
+      ...securityArgs,
+      "resume",
       sessionId,
       "-",
     ],

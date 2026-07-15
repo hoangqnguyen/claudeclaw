@@ -7,7 +7,7 @@ description: Explain the installed ClaudeClaw for Codex controls and usage. Use 
 
 Show the supported plugin skills and a one-line purpose for each:
 
-- start, stop, status, clear
+- start, stop, status, clear, migrate
 - config, jobs, logs
 - telegram, discord
 

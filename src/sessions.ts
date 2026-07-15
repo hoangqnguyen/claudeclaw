@@ -1,9 +1,8 @@
 import { dirname, join } from "path";
 import { unlink, readdir, rename, mkdir } from "fs/promises";
-import { getAgentsDir } from "./config";
+import { RUNTIME_DIR } from "./runtime-paths";
 
-const HEARTBEAT_DIR = join(process.cwd(), ".claude", "claudeclaw");
-const SESSION_FILE = join(HEARTBEAT_DIR, "session.json");
+const SESSION_FILE = join(RUNTIME_DIR, "session.json");
 
 export interface GlobalSession {
   sessionId: string;
@@ -19,7 +18,7 @@ export interface GlobalSession {
 let current: GlobalSession | null = null;
 
 function sessionPathFor(agentName?: string): string {
-  if (agentName) return join(getAgentsDir(), agentName, "session.json");
+  if (agentName) return join(RUNTIME_DIR, "agents", encodeURIComponent(agentName), "session.json");
   return SESSION_FILE;
 }
 
@@ -42,7 +41,9 @@ async function loadSession(agentName?: string): Promise<GlobalSession | null> {
 
 async function saveSession(session: GlobalSession, agentName?: string): Promise<void> {
   if (!agentName) current = session;
-  await Bun.write(sessionPathFor(agentName), JSON.stringify(session, null, 2) + "\n");
+  const path = sessionPathFor(agentName);
+  await mkdir(dirname(path), { recursive: true });
+  await Bun.write(path, JSON.stringify(session, null, 2) + "\n");
 }
 
 /** Returns the existing session or null. Never creates one. */
@@ -116,11 +117,11 @@ export async function resetSession(agentName?: string): Promise<void> {
 // Fallback sessions are stored alongside primary sessions but keyed separately.
 // They persist across rate-limit events so the fallback provider accumulates context.
 
-const FALLBACK_SESSION_FILE = join(HEARTBEAT_DIR, "session_fallback.json");
+const FALLBACK_SESSION_FILE = join(RUNTIME_DIR, "session_fallback.json");
 
 function fallbackSessionPathFor(agentName?: string, threadId?: string): string {
-  if (threadId) return join(HEARTBEAT_DIR, "fallback-sessions", `${encodeURIComponent(threadId)}.json`);
-  if (agentName) return join(getAgentsDir(), agentName, "session_fallback.json");
+  if (threadId) return join(RUNTIME_DIR, "fallback-sessions", `${encodeURIComponent(threadId)}.json`);
+  if (agentName) return join(RUNTIME_DIR, "agents", encodeURIComponent(agentName), "session_fallback.json");
   return FALLBACK_SESSION_FILE;
 }
 
@@ -186,7 +187,7 @@ export async function backupSession(): Promise<string | null> {
   // Find next backup index
   let files: string[];
   try {
-    files = await readdir(HEARTBEAT_DIR);
+    files = await readdir(RUNTIME_DIR);
   } catch {
     files = [];
   }
@@ -196,7 +197,7 @@ export async function backupSession(): Promise<string | null> {
   const nextIndex = indices.length > 0 ? Math.max(...indices) + 1 : 1;
 
   const backupName = `session_${nextIndex}.backup`;
-  const backupPath = join(HEARTBEAT_DIR, backupName);
+  const backupPath = join(RUNTIME_DIR, backupName);
   await rename(SESSION_FILE, backupPath);
   current = null;
 

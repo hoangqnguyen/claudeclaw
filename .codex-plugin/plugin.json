@@ -1,6 +1,6 @@
 {
   "name": "claudeclaw-codex",
-  "version": "1.0.43+codex.20260715001604",
+  "version": "1.0.43+codex.20260715123101",
   "description": "Cron-like daemon that runs Codex tasks on schedules and messaging channels",
   "author": {
     "name": "moazbuilds"

@@ -66,15 +66,44 @@ Open a new Codex task in the project you want ClaudeClaw to manage. Type `/skill
 $claudeclaw-codex:start
 ```
 
-Codex plugins expose workflows through `/skills`; arbitrary plugin commands such as `/claudeclaw:start` are not a supported Codex command type. The available namespaced skills are `start`, `stop`, `status`, `clear`, `config`, `jobs`, `logs`, `telegram`, `discord`, and `help`.
+Codex plugins expose workflows through `/skills`; arbitrary plugin commands such as `/claudeclaw:start` are not a supported Codex command type. The available namespaced skills are `start`, `stop`, `status`, `clear`, `migrate`, `config`, `jobs`, `logs`, `telegram`, `discord`, and `help`.
 
 Configuration is stored in `.claude/claudeclaw/settings.json` for compatibility with existing deployments. Set channel tokens and allowlists there, then restart the daemon. The web dashboard binds to localhost by default and prints its bearer-token URL on startup.
 
 ### Running multiple instances
 
-Run each instance from its own project directory; its PID, settings, sessions, jobs, and logs stay under that project's `.claude/claudeclaw/` directory. Web dashboards automatically try the next available port when their preferred port is occupied.
+Run each instance from its own project directory. Settings and jobs stay under that project's `.claude/claudeclaw/`; PID, sessions, logs, inbox, state, Whisper cache, and web token default to a hashed per-project directory under the machine's local application-data folder. An ownership manifest prevents two projects from accidentally sharing runtime state. Web dashboards automatically try the next available port when their preferred port is occupied.
 
-Telegram permits only one `getUpdates` receiver per bot token. ClaudeClaw enforces that rule across local projects with a global polling lease: the first instance receives messages, while later instances sharing that token remain send-only and print the owning PID/project. Give every receiving instance a separate bot token, or set `telegram.receiveEnabled` to `false` on intentionally send-only instances. Bot tokens are hashed and never stored in lease filenames.
+Telegram permits only one `getUpdates` receiver per bot token. ClaudeClaw enforces that rule across local projects with a global polling lease: the first instance receives messages, while later instances sharing that token remain send-only and print the owning PID/project. Discord bot tokens and Slack app tokens use the same one-receiver lease. Give every receiving instance a separate channel credential, or set that channel's `receiveEnabled` to `false` on intentionally send-only instances. Credentials are hashed and never stored in lease filenames.
+
+The local hashed path is automatic and mandatory; custom runtime overrides are rejected so ownership checks and `status --all` remain complete. Run `migrate` without flags for a credential-safe Claude-to-Codex report; it changes nothing unless `--apply` is supplied, refuses live daemons, and never resumes Claude sessions.
+
+Every scheduled job needs an explicit Codex `profile:` listed in `security.allowedJobProfiles`; heartbeat similarly needs `heartbeat.profile`. `migrate --apply` sets the persistent `security.migrationPending` gate. While that gate or `CLAUDECLAW_SUPPRESS_DELIVERY=1` is active, every Codex path uses `security.suppressedJobProfile`, channels and plugin services stay off, and CLI overrides enforce a read-only/no-shell/no-browser/no-app boundary with only the bundled readers MCP. Clearing the setting requires a restart. Codex profiles live at `~/.codex/<name>.config.toml`.
+
+The bundled desktop adapters are deliberately read-only and allowlist-bound:
+
+Configure their operator-owned policy in the target project's `.claude/claudeclaw/settings.json`:
+
+```json
+{
+  "desktopReaders": {
+    "outlookStoreIds": ["<stable StoreID>"],
+    "zaloContacts": ["Work contact"],
+    "zaloPort": 9222
+  }
+}
+```
+
+MCP calls may omit those lists or narrow them, but cannot add stores, contacts, or change the Zalo port. Outlook store discovery is intentionally manual and is not exposed as an MCP tool:
+
+```powershell
+powershell -File "<plugin-root>\scripts\integrations\outlook-stores.ps1"
+$storeIds = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('["<StoreID from the first command>"]'))
+powershell -File "<plugin-root>\scripts\integrations\outlook-read.ps1" -SinceEpoch 0 -StoreIdsBase64 $storeIds -MaxItems 50
+bun run "<plugin-root>\scripts\integrations\zalo-read.ts" --contact "Work contact" --max-items 20
+```
+
+Outlook fails closed if any configured store ID is unavailable and returns the newest requested messages across all configured stores. Zalo accepts only a verified Zalo target and fixed, row-contained conversation previews from an already-running loopback CDP endpoint; it never launches, kills, clicks, types, or falls back to whole-page text.
 
 ### Codex plugin metadata
 
@@ -99,12 +128,12 @@ Run `claudeclaw config` for guided setup if you're unsure of your user ID.
 
 ### v1.1.0 — Web UI bearer token gate
 
-All `/api/*` routes (except `/api/health`) now require an `Authorization: Bearer <token>` header. The token is auto-generated on first start and written to `.claude/claudeclaw/web.token`. The daemon also prints the full URL with the token embedded when the web UI starts.
+All `/api/*` routes (except `/api/health`) now require an `Authorization: Bearer <token>` header. The token is auto-generated on first start and written to the owned runtime-state directory as `web.token`. The daemon also prints the full URL with the token embedded when the web UI starts.
 
 **Migration:** update any scripts that call `/api/state` or other API routes to pass the token:
 
 ```
-Authorization: Bearer <contents of .claude/claudeclaw/web.token>
+Authorization: Bearer <contents of <runtime-dir>/web.token>
 ```
 
 Existing `/api/inject` users who configured `settings.apiToken` are unaffected; that fallback still works.
