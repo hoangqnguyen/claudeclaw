@@ -9,7 +9,9 @@ $ErrorActionPreference = 'Stop'
 if ($SinceEpoch -lt 0) { throw 'SinceEpoch must be non-negative' }
 try {
   $storeIdsJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($StoreIdsBase64))
-  $StoreIds = @($storeIdsJson | ConvertFrom-Json)
+  $decodedStoreIds = $storeIdsJson | ConvertFrom-Json
+  $StoreIds = @()
+  foreach ($entry in $decodedStoreIds) { $StoreIds += $entry }
 } catch {
   throw 'StoreIdsBase64 must contain a JSON array encoded as UTF-8 base64'
 }
@@ -24,7 +26,9 @@ $ConfiguredStoreIds = $StoreIds
 if (-not [string]::IsNullOrWhiteSpace($ConfiguredStoreIdsBase64)) {
   try {
     $configuredJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($ConfiguredStoreIdsBase64))
-    $ConfiguredStoreIds = @($configuredJson | ConvertFrom-Json)
+    $decodedConfiguredStoreIds = $configuredJson | ConvertFrom-Json
+    $ConfiguredStoreIds = @()
+    foreach ($entry in $decodedConfiguredStoreIds) { $ConfiguredStoreIds += $entry }
   } catch {
     throw 'ConfiguredStoreIdsBase64 must contain a JSON array encoded as UTF-8 base64'
   }

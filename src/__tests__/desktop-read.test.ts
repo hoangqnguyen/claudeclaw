@@ -145,6 +145,8 @@ describe("desktop read adapter policy", () => {
   it("keeps Outlook fail-closed and globally orders results", async () => {
     const script = await Bun.file(join(import.meta.dir, "..", "..", "scripts", "integrations", "outlook-read.ps1")).text();
     expect(script).toContain("configured Outlook StoreIDs were not found");
+    expect(script).toContain("foreach ($entry in $decodedStoreIds)");
+    expect(script).toContain("foreach ($entry in $decodedConfiguredStoreIds)");
     expect(script).toContain("$ConfiguredStoreIds | Where-Object");
     expect(script).toContain("Sort-Object receivedEpoch -Descending | Select-Object -First $MaxItems");
   });
