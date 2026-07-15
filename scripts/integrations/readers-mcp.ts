@@ -34,6 +34,33 @@ export const READER_TOOLS = [
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
+  {
+    name: "whatsapp_previews",
+    description: "Read previews for the project's configured WhatsApp chats, optionally narrowed to a subset.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        chats: { type: "array", minItems: 1, maxItems: 20, items: { type: "string", minLength: 1, maxLength: 200 } },
+        maxItems: { type: "integer", minimum: 1, maximum: 200, default: 50 },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "legacy_history_search",
+    description: "Search the project's read-only archived Claude memory and transcript history.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", minLength: 2, maxLength: 160 },
+        maxItems: { type: "integer", minimum: 1, maximum: 50, default: 20 },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
 ] as const;
 
 type JsonObject = Record<string, unknown>;
@@ -110,7 +137,7 @@ function validateOutlookMessages(raw: unknown, storeIds: string[], maxItems: num
   return messages.sort((a, b) => (b as { receivedEpoch: number }).receivedEpoch - (a as { receivedEpoch: number }).receivedEpoch);
 }
 
-async function loadDesktopReaderPolicy(): Promise<unknown> {
+async function loadProjectSettings(): Promise<JsonObject> {
   const settingsPath = join(process.cwd(), ".claude", "claudeclaw", "settings.json");
   let settings: unknown;
   try {
@@ -121,7 +148,17 @@ async function loadDesktopReaderPolicy(): Promise<unknown> {
   if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
     throw new Error("project settings are invalid");
   }
-  return (settings as JsonObject).desktopReaders;
+  return settings as JsonObject;
+}
+
+async function loadDesktopReaderPolicy(): Promise<unknown> {
+  return (await loadProjectSettings()).desktopReaders;
+}
+
+async function loadLegacyHistoryRoot(): Promise<string> {
+  const root = (await loadProjectSettings()).legacyHistoryRoot;
+  if (typeof root !== "string" || !root.trim()) throw new Error("legacyHistoryRoot is not configured");
+  return root.trim();
 }
 
 async function callTool(name: unknown, rawArguments: unknown): Promise<unknown> {
@@ -155,6 +192,32 @@ async function callTool(name: unknown, rawArguments: unknown): Promise<unknown> 
     const command = [process.execPath, "run", join(SCRIPT_DIR, "zalo-read.ts"), "--max-items", String(request.maxItems), "--port", String(request.port)];
     for (const contact of request.contacts) command.push("--contact", contact);
     return runJsonCommand(command);
+  }
+  if (name === "whatsapp_previews") {
+    allowOnly(args, ["chats", "maxItems"]);
+    const request = bindDesktopReadPolicy(await loadDesktopReaderPolicy(), {
+      source: "whatsapp",
+      chats: args.chats as string[] | undefined,
+      maxItems: args.maxItems as number | undefined,
+    });
+    const command = [process.execPath, "run", join(SCRIPT_DIR, "whatsapp-read.ts"), "--max-items", String(request.maxItems), "--port", String(request.port)];
+    for (const chat of request.chats) command.push("--chat", chat);
+    return runJsonCommand(command);
+  }
+  if (name === "legacy_history_search") {
+    allowOnly(args, ["query", "maxItems"]);
+    const query = args.query;
+    const maxItems = args.maxItems ?? 20;
+    if (typeof query !== "string" || query.trim().length < 2 || query.length > 160 || /[\r\n\0]/.test(query)) {
+      throw new Error("query must be 2 to 160 printable characters");
+    }
+    if (!Number.isInteger(maxItems) || (maxItems as number) < 1 || (maxItems as number) > 50) {
+      throw new Error("maxItems must be between 1 and 50");
+    }
+    return runJsonCommand([
+      process.execPath, "run", join(SCRIPT_DIR, "legacy-history-search.ts"),
+      "--root", await loadLegacyHistoryRoot(), "--query", query.trim(), "--max-items", String(maxItems),
+    ]);
   }
   throw new Error("unknown reader tool");
 }

@@ -13,8 +13,9 @@ import {
 } from "../integrations/desktop-read";
 
 describe("desktop read adapter policy", () => {
-  it("requires an explicit Zalo contact allowlist", () => {
+  it("requires explicit desktop chat allowlists", () => {
     expect(() => validateDesktopReadRequest({ source: "zalo" })).toThrow();
+    expect(() => validateDesktopReadRequest({ source: "whatsapp" })).toThrow();
   });
 
   it("requires an explicit Outlook store allowlist", () => {
@@ -37,6 +38,8 @@ describe("desktop read adapter policy", () => {
       outlookStoreIds: ["store-a", "store-b"],
       zaloContacts: ["Work", "Family"],
       zaloPort: 9333,
+      whatsappChats: ["Project"],
+      whatsappPort: 9223,
     };
     expect(bindDesktopReadPolicy(policy, { source: "outlook" }).storeIds).toEqual(["store-a", "store-b"]);
     expect(bindDesktopReadPolicy(policy, { source: "outlook", storeIds: ["store-b"] })).toMatchObject({
@@ -46,6 +49,10 @@ describe("desktop read adapter policy", () => {
     expect(bindDesktopReadPolicy(policy, { source: "zalo", contacts: ["Work"] })).toMatchObject({
       contacts: ["Work"],
       port: 9333,
+    });
+    expect(bindDesktopReadPolicy(policy, { source: "whatsapp" })).toMatchObject({
+      chats: ["Project"],
+      port: 9223,
     });
     expect(() => bindDesktopReadPolicy(policy, { source: "outlook", storeIds: ["store-c"] })).toThrow("outside");
     expect(() => bindDesktopReadPolicy(policy, { source: "zalo", contacts: ["work"] })).toThrow("outside");
@@ -126,7 +133,7 @@ describe("desktop read adapter policy", () => {
       expect(responses).toHaveLength(5);
       expect(responses[0].result.protocolVersion).toBe("2025-06-18");
       expect(responses[1].result.tools.map((tool: { name: string }) => tool.name)).toEqual([
-        "outlook_read", "zalo_previews",
+        "outlook_read", "zalo_previews", "whatsapp_previews", "legacy_history_search",
       ]);
       expect(responses[1].result.tools.every((tool: { annotations: { readOnlyHint: boolean } }) => tool.annotations.readOnlyHint)).toBe(true);
       expect(responses.slice(2).every((response) => response.result.isError)).toBe(true);

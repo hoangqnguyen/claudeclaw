@@ -21,3 +21,19 @@ export function extractErrorDetail(result: { stdout: string; stderr: string }): 
 
   return stdout;
 }
+
+function cleanRunMetadata(value: string | undefined): string {
+  return (value?.trim() || "default")
+    .replace(/[\r\n\[\]]+/g, " ")
+    .replace(/\s+/g, " ");
+}
+
+/** Append runner-owned model metadata without relying on model-generated text. */
+export function appendRunMetadata(text: string, model: string | undefined, reasoning: string | undefined): string {
+  const body = text.trimEnd() || "(empty response)";
+  return `${body}\n\n${runMetadataFooter(model, reasoning)}`;
+}
+
+export function runMetadataFooter(model: string | undefined, reasoning: string | undefined): string {
+  return `[${cleanRunMetadata(model)} / ${cleanRunMetadata(reasoning)}]`;
+}

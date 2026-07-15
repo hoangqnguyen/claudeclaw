@@ -1,13 +1,14 @@
 export interface DesktopReadRequest {
-  source: "outlook" | "zalo";
+  source: "outlook" | "zalo" | "whatsapp";
   sinceEpoch?: number;
   storeIds?: string[];
   contacts?: string[];
+  chats?: string[];
   maxItems?: number;
 }
 
 export interface PolicyBoundDesktopReadRequest extends Required<DesktopReadRequest> {
-  /** Set only for Zalo; the caller cannot override this operator-owned endpoint. */
+  /** Set only for CDP-backed readers; the caller cannot override this operator-owned endpoint. */
   port: number | null;
   /** The complete operator-owned list, retained even when the model narrows its request. */
   operatorAllowlist: string[];
@@ -25,16 +26,18 @@ function cleanList(values: string[] | undefined, label: string, maxLength: numbe
 
 /** Validate the complete allowlisted request surface exposed to desktop adapters. */
 export function validateDesktopReadRequest(request: DesktopReadRequest): Required<DesktopReadRequest> {
-  if (request.source !== "outlook" && request.source !== "zalo") throw new Error("Unsupported desktop source");
+  if (request.source !== "outlook" && request.source !== "zalo" && request.source !== "whatsapp") throw new Error("Unsupported desktop source");
   const sinceEpoch = request.sinceEpoch ?? 0;
   if (!Number.isFinite(sinceEpoch) || sinceEpoch < 0) throw new Error("sinceEpoch must be a non-negative number");
   const maxItems = request.maxItems ?? 50;
   if (!Number.isInteger(maxItems) || maxItems < 1 || maxItems > 200) throw new Error("maxItems must be between 1 and 200");
   const storeIds = cleanList(request.storeIds, "storeIds", 4096);
   const contacts = cleanList(request.contacts, "contacts", 200);
+  const chats = cleanList(request.chats, "chats", 200);
   if (request.source === "outlook" && storeIds.length === 0) throw new Error("Outlook reads require an explicit store ID allowlist");
   if (request.source === "zalo" && contacts.length === 0) throw new Error("Zalo reads require an explicit contact allowlist");
-  return { source: request.source, sinceEpoch, storeIds, contacts, maxItems };
+  if (request.source === "whatsapp" && chats.length === 0) throw new Error("WhatsApp reads require an explicit chat allowlist");
+  return { source: request.source, sinceEpoch, storeIds, contacts, chats, maxItems };
 }
 
 function policyObject(raw: unknown): Record<string, unknown> {
@@ -78,6 +81,15 @@ export function bindDesktopReadPolicy(policyRaw: unknown, request: DesktopReadRe
     }
     const validated = validateDesktopReadRequest({ ...request, contacts: contacts.selected });
     return { ...validated, port: port as number, operatorAllowlist: contacts.configured };
+  }
+  if (request.source === "whatsapp") {
+    const chats = narrowConfiguredList(policy.whatsappChats, request.chats, "whatsappChats", 200);
+    const port = policy.whatsappPort;
+    if (!Number.isInteger(port) || (port as number) < 1 || (port as number) > 65535) {
+      throw new Error("desktopReaders.whatsappPort must be configured between 1 and 65535");
+    }
+    const validated = validateDesktopReadRequest({ ...request, chats: chats.selected });
+    return { ...validated, port: port as number, operatorAllowlist: chats.configured };
   }
   throw new Error("Unsupported desktop source");
 }

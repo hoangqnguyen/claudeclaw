@@ -31,6 +31,7 @@ import { getPluginManager, type EventContext } from "./plugins";
 import { buildCodexArgs, buildCodexPrompt, parseCodexEvent } from "./codex-cli";
 import { LOGS_DIR, RUNTIME_DIR } from "./runtime-paths";
 import { deliverySuppressionSecurityArgs, isDeliverySuppressedForSecurity, isMigrationSafetyPending, requireAutomationProfile, resolveSuppressedDeliveryProfile } from "./delivery";
+import { appendRunMetadata, runMetadataFooter } from "./messaging";
 
 const ACTIVE_RUNS_FILE = join(RUNTIME_DIR, "active-runs");
 const PERMISSION_MODE_FILE = join(RUNTIME_DIR, "permission-mode.json");
@@ -1104,6 +1105,14 @@ async function execCodex(
     }
   }
 
+  if (exitCode === 0) {
+    stdout = appendRunMetadata(
+      stdout,
+      usedFallback ? fallbackConfig.model : primaryConfig.model,
+      reasoningEffort,
+    );
+  }
+
   const result: RunResult = {
     stdout,
     stderr,
@@ -1175,7 +1184,9 @@ async function execCodex(
       console.log(`[${new Date().toLocaleTimeString()}] Retrying ${name} after compact...`);
       const retryExec = await runCodexStream(args, primaryConfig.model, primaryConfig.api, baseEnv, timeoutMs, spawnCwd);
       const retryResult: RunResult = {
-        stdout: retryExec.rawStdout,
+        stdout: retryExec.exitCode === 0
+          ? appendRunMetadata(retryExec.rawStdout, primaryConfig.model, reasoningEffort)
+          : retryExec.rawStdout,
         stderr: retryExec.stderr,
         exitCode: retryExec.exitCode,
       };
@@ -1372,6 +1383,9 @@ async function streamCodex(
   }
 
   // Ensure unblock fires even if something unexpected happened
+  if ((proc.exitCode ?? 1) === 0) {
+    onChunk(`\n\n${runMetadataFooter(model, routing?.reasoningEffort)}`);
+  }
   maybeUnblock();
 
   // Plugins: agent_end
@@ -1447,6 +1461,7 @@ const FORK_SYSTEM_PROMPT = [
 ].join("\n");
 
 const FORK_MODEL = "gpt-5.4-mini";
+const FORK_REASONING = "low";
 
 // Forks are lightweight watchers — hard-kill after 2 minutes.
 const FORK_TIMEOUT_MS = 120_000;
@@ -1460,7 +1475,9 @@ const FORK_TIMEOUT_MS = 120_000;
  * cannot hang indefinitely or grow memory unbounded.
  */
 export async function runFork(prompt: string, timeoutMs = FORK_TIMEOUT_MS): Promise<RunResult> {
-  return runDetachedPrompt(prompt, timeoutMs, buildSecurityArgs(getSettings().security));
+  const result = await runDetachedPrompt(prompt, timeoutMs, buildSecurityArgs(getSettings().security));
+  if (result.exitCode === 0) result.stdout = appendRunMetadata(result.stdout, FORK_MODEL, FORK_REASONING);
+  return result;
 }
 
 /** Isolated classifier path for untrusted text: no shell, apps, web, hooks, plugins, or MCP. */
@@ -1482,6 +1499,7 @@ async function runDetachedPrompt(
     "--output-format", "json",
     ...securityArgs,
     "--model", FORK_MODEL,
+    "--reasoning-effort", FORK_REASONING,
     "--append-system-prompt", FORK_SYSTEM_PROMPT,
   ];
   const invocation = translateCodexInvocation(args, FORK_MODEL);
