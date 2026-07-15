@@ -326,6 +326,7 @@ function translateCodexInvocation(baseArgs: string[], model: string): { args: st
   const prompt = readArg(baseArgs, "-p") ?? "";
   const sessionId = readArg(baseArgs, "--resume");
   const context = readArg(baseArgs, "--append-system-prompt");
+  const reasoningEffort = readArg(baseArgs, "--reasoning-effort") as import("./config").ReasoningEffort | undefined;
   const securityArgs: string[] = [];
 
   for (let i = 0; i < baseArgs.length; i++) {
@@ -335,7 +336,7 @@ function translateCodexInvocation(baseArgs: string[], model: string): { args: st
   }
 
   return {
-    args: buildCodexArgs({ sessionId, model, securityArgs }),
+    args: buildCodexArgs({ sessionId, model, securityArgs, reasoningEffort }),
     prompt: buildCodexPrompt(prompt, context ? [context] : []),
   };
 }
@@ -824,17 +825,22 @@ async function execCodex(
   let primaryConfig: ModelConfig;
   let taskType = "unknown";
   let routingReasoning = "";
+  let reasoningEffort: import("./config").ReasoningEffort | undefined;
+  const routing = agentic.enabled ? selectModel(prompt, agentic.modes, agentic.defaultMode) : undefined;
+
+  if (routing) {
+    taskType = routing.taskType;
+    reasoningEffort = routing.reasoningEffort;
+    routingReasoning = routing.reasoning;
+  }
 
   if (modelOverride) {
     primaryConfig = { model: modelOverride, api };
     console.log(`[${new Date().toLocaleTimeString()}] Job model override: ${modelOverride}`);
-  } else if (agentic.enabled) {
-    const routing = selectModel(prompt, agentic.modes, agentic.defaultMode);
+  } else if (routing) {
     primaryConfig = { model: routing.model, api };
-    taskType = routing.taskType;
-    routingReasoning = routing.reasoning;
     console.log(
-      `[${new Date().toLocaleTimeString()}] Agentic routing: ${routing.taskType} → ${routing.model} (${routing.reasoning})`
+      `[${new Date().toLocaleTimeString()}] Agentic routing: ${routing.taskType} -> ${routing.model}/${routing.reasoningEffort} (${routing.reasoning})`
     );
   } else {
     primaryConfig = { model, api };
@@ -858,6 +864,7 @@ async function execCodex(
 
   // The adapter captures the thread id and final agent message from Codex JSONL events.
   const args = [CODEX_EXECUTABLE, "-p", prompt, "--output-format", "stream-json", "--verbose", ...securityArgs];
+  if (reasoningEffort) args.push("--reasoning-effort", reasoningEffort);
 
   if (!isNew) {
     args.push("--resume", existing.sessionId);
@@ -1218,7 +1225,9 @@ async function streamCodex(
   }
 
   const existing = await getSession();
-  const { security, model, api } = getSettings();
+  const { security, model: configuredModel, api, agentic } = getSettings();
+  const routing = agentic.enabled ? selectModel(prompt, agentic.modes, agentic.defaultMode) : undefined;
+  const model = routing?.model ?? configuredModel;
   const securityArgs = buildSecurityArgs(security);
 
   // Plugins: before_agent_start
@@ -1230,6 +1239,7 @@ async function streamCodex(
   // so we can unblock the UI as soon as Codex acknowledges, not after sub-agents finish.
   // --verbose is required for stream-json to produce output in -p (print) mode.
   const args = [CODEX_EXECUTABLE, "-p", prompt, "--output-format", "stream-json", "--verbose", ...securityArgs];
+  if (routing) args.push("--reasoning-effort", routing.reasoningEffort);
 
   if (existing) args.push("--resume", existing.sessionId);
 

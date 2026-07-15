@@ -18,6 +18,13 @@ describe("Codex CLI adapter", () => {
     ]);
   });
 
+  it("sets reasoning effort as a global Codex override", () => {
+    expect(buildCodexArgs({ model: "gpt-5.6-sol", reasoningEffort: "high" })).toEqual([
+      "codex", "-c", 'model_reasoning_effort="high"', "exec",
+      "--color", "never", "--skip-git-repo-check", "--json", "--model", "gpt-5.6-sol", "-",
+    ]);
+  });
+
   it("keeps runtime context in stdin", () => {
     const prompt = buildCodexPrompt("hello", ["policy"]);
     expect(prompt).toContain("<codexclaw-context>\npolicy\n</codexclaw-context>");

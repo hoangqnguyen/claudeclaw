@@ -1,7 +1,10 @@
+import type { ReasoningEffort } from "./config";
+
 export interface CodexInvocationOptions {
   sessionId?: string;
   model?: string;
   securityArgs?: string[];
+  reasoningEffort?: ReasoningEffort;
 }
 
 export interface ParsedCodexEvent {
@@ -15,7 +18,9 @@ export interface ParsedCodexEvent {
 /** Build a Codex exec invocation that reads the full prompt from stdin. */
 export function buildCodexArgs(options: CodexInvocationOptions = {}): string[] {
   const args = [
-    "codex", "exec",
+    "codex",
+    ...(options.reasoningEffort ? ["-c", `model_reasoning_effort=\"${options.reasoningEffort}\"`] : []),
+    "exec",
     "--color", "never",
     "--skip-git-repo-check",
     ...(options.securityArgs ?? []),

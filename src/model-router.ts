@@ -3,13 +3,32 @@
  * Each mode defines a name, model, keywords, and optional phrases.
  */
 
-import type { AgenticMode } from "./config";
+import type { AgenticMode, ReasoningEffort } from "./config";
 
 interface TaskClassification {
   mode: string;
   model: string;
   confidence: number;
   reasoning: string;
+}
+
+const COMPLEXITY_MODES = ["simple", "standard", "complex", "critical"] as const;
+
+function complexityScore(prompt: string): number {
+  const text = prompt.toLowerCase();
+  let score = text.length > 1800 ? 2 : text.length > 600 ? 1 : 0;
+  if (/```|\b(?:multiple files|across the codebase|end[- ]to[- ]end)\b/.test(text)) score++;
+  if (/\b(?:architect|migration|concurren|distributed|performance|root cause|refactor|trade-?off)\b/.test(text)) score++;
+  if (/\b(?:security|production|data loss|authentication|permission|breaking change)\b/.test(text)) score += 2;
+  if (/\b(?:typo|rename|format|one line|quick|simple)\b/.test(text)) score--;
+  return Math.max(0, score);
+}
+
+function selectComplexityMode(prompt: string, modes: AgenticMode[]): AgenticMode | undefined {
+  if (!COMPLEXITY_MODES.every((name) => modes.some((mode) => mode.name === name))) return undefined;
+  const score = complexityScore(prompt);
+  const name = score === 0 ? "simple" : score <= 2 ? "standard" : score <= 3 ? "complex" : "critical";
+  return modes.find((mode) => mode.name === name);
 }
 
 /**
@@ -106,11 +125,18 @@ export function selectModel(
   prompt: string,
   modes: AgenticMode[],
   defaultMode: string,
-): { model: string; taskType: string; reasoning: string } {
+): { model: string; taskType: string; reasoningEffort: ReasoningEffort; reasoning: string } {
+  const complexityMode = selectComplexityMode(prompt, modes);
+  if (complexityMode) {
+    const score = complexityScore(prompt);
+    return { model: complexityMode.model, taskType: complexityMode.name, reasoningEffort: complexityMode.reasoningEffort ?? "medium", reasoning: `complexity score ${score}` };
+  }
   const classification = classifyTask(prompt, modes, defaultMode);
+  const selected = modes.find((mode) => mode.name === classification.mode);
   return {
     model: classification.model,
     taskType: classification.mode,
+    reasoningEffort: selected?.reasoningEffort ?? (complexityScore(prompt) >= 3 ? "high" : "medium"),
     reasoning: classification.reasoning,
   };
 }

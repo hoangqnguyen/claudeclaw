@@ -130,6 +130,8 @@ Text attachments sent to the Discord bot are now truncated at **2,048 bytes** (p
 
 ## Features
 
+Automatic routing selects `gpt-5.6-luna`/low for small tasks, `gpt-5.6-terra`/medium for normal work, and `gpt-5.6-sol`/high or xhigh for complex and high-risk work. Set `agentic.enabled` to `false` to keep one fixed model; explicit job model overrides still win.
+
 ### Automation
 - **Heartbeat:** Periodic check-ins with configurable intervals, quiet hours, and editable prompts.
 - **Cron Jobs:** Timezone-aware schedules for repeating or one-time tasks with reliable execution.

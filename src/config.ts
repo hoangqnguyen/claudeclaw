@@ -38,12 +38,13 @@ const DEFAULT_SETTINGS: Settings = {
     api: "",
   },
   agentic: {
-    enabled: false,
-    defaultMode: "implementation",
+    enabled: true,
+    defaultMode: "standard",
     modes: [
       {
-        name: "planning",
-        model: "gpt-5.5",
+        name: "simple",
+        model: "gpt-5.6-luna",
+        reasoningEffort: "low",
         keywords: [
           "plan", "design", "architect", "strategy", "approach",
           "research", "investigate", "analyze", "explore", "understand",
@@ -57,8 +58,9 @@ const DEFAULT_SETTINGS: Settings = {
         ],
       },
       {
-        name: "implementation",
-        model: "gpt-5.4",
+        name: "standard",
+        model: "gpt-5.6-terra",
+        reasoningEffort: "medium",
         keywords: [
           "implement", "code", "write", "create", "build", "add",
           "fix", "debug", "refactor", "update", "modify", "change",
@@ -67,6 +69,8 @@ const DEFAULT_SETTINGS: Settings = {
           "generate", "scaffold", "setup", "initialize",
         ],
       },
+      { name: "complex", model: "gpt-5.6-sol", reasoningEffort: "high", keywords: [] },
+      { name: "critical", model: "gpt-5.6-sol", reasoningEffort: "xhigh", keywords: [] },
     ],
   },
   timezone: "UTC",
@@ -193,9 +197,12 @@ export interface Settings {
 export interface AgenticMode {
   name: string;
   model: string;
+  reasoningEffort?: ReasoningEffort;
   keywords: string[];
   phrases?: string[];
 }
+
+export type ReasoningEffort = "low" | "medium" | "high" | "xhigh";
 
 export interface AgenticConfig {
   enabled: boolean;
@@ -268,7 +275,9 @@ function parseAgenticMode(raw: any): AgenticMode | null {
   const phrases = Array.isArray(raw.phrases)
     ? raw.phrases.filter((p: unknown) => typeof p === "string").map((p: string) => p.toLowerCase().trim())
     : undefined;
-  return { name, model, keywords, ...(phrases && phrases.length > 0 ? { phrases } : {}) };
+  const efforts = new Set<ReasoningEffort>(["low", "medium", "high", "xhigh"]);
+  const reasoningEffort = efforts.has(raw.reasoningEffort) ? raw.reasoningEffort as ReasoningEffort : undefined;
+  return { name, model, keywords, ...(reasoningEffort ? { reasoningEffort } : {}), ...(phrases && phrases.length > 0 ? { phrases } : {}) };
 }
 
 function parseAgenticConfig(raw: any): AgenticConfig {
@@ -285,8 +294,8 @@ function parseAgenticConfig(raw: any): AgenticConfig {
       enabled,
       defaultMode: "implementation",
       modes: [
-        { ...defaults.modes[0], model: planningModel },
-        { ...defaults.modes[1], model: implModel },
+        { name: "planning", model: planningModel, reasoningEffort: "high", keywords: ["plan", "design", "architect", "research", "analyze", "review"] },
+        { name: "implementation", model: implModel, reasoningEffort: "medium", keywords: ["implement", "code", "build", "fix", "refactor", "test"] },
       ],
     };
   }
@@ -302,7 +311,7 @@ function parseAgenticConfig(raw: any): AgenticConfig {
 
   return {
     enabled,
-    defaultMode: typeof raw.defaultMode === "string" ? raw.defaultMode.trim() : "implementation",
+    defaultMode: typeof raw.defaultMode === "string" ? raw.defaultMode.trim() : defaults.defaultMode,
     modes: modes.length > 0 ? modes : defaults.modes,
   };
 }
