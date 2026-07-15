@@ -115,6 +115,16 @@ describe("desktop read adapter policy", () => {
     expect(script).not.toContain("document.body");
   });
 
+  it("keeps deep chat reads fixed, bounded, and read-only", async () => {
+    const script = await Bun.file(join(import.meta.dir, "..", "..", "scripts", "integrations", "thread-read.ts")).text();
+    expect(script).toContain(".chat-message");
+    expect(script).toContain('[data-testid="msg-container"]');
+    expect(script).toContain('"Input.dispatchMouseEvent"');
+    expect(script).toContain('scope: "rendered-recent"');
+    expect(script).toContain("maxItems > 100");
+    expect(script).not.toContain("document.body");
+  });
+
   it("exposes only policy-bound reads and keeps discovery operator-only", async () => {
     const server = join(import.meta.dir, "..", "..", "scripts", "integrations", "readers-mcp.ts");
     const project = await mkdtemp(join(tmpdir(), "claudeclaw-readers-"));
@@ -145,7 +155,7 @@ describe("desktop read adapter policy", () => {
       expect(responses).toHaveLength(5);
       expect(responses[0].result.protocolVersion).toBe("2025-06-18");
       expect(responses[1].result.tools.map((tool: { name: string }) => tool.name)).toEqual([
-        "outlook_read", "zalo_previews", "whatsapp_previews", "legacy_history_search",
+        "outlook_read", "zalo_previews", "zalo_messages", "whatsapp_previews", "whatsapp_messages", "legacy_history_search",
       ]);
       expect(responses[1].result.tools.every((tool: { annotations: { readOnlyHint: boolean } }) => tool.annotations.readOnlyHint)).toBe(true);
       expect(responses.slice(2).every((response) => response.result.isError)).toBe(true);

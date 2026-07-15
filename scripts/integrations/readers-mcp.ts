@@ -35,6 +35,15 @@ export const READER_TOOLS = [
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
+    name: "zalo_messages",
+    description: "Open one configured Zalo conversation and read its recent locally rendered messages.",
+    inputSchema: { type: "object", properties: {
+      contact: { type: "string", minLength: 1, maxLength: 200 },
+      maxItems: { type: "integer", minimum: 1, maximum: 100, default: 50 },
+    }, required: ["contact"], additionalProperties: false },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
     name: "whatsapp_previews",
     description: "Read previews for the project's configured WhatsApp chats, optionally narrowed to a subset.",
     inputSchema: {
@@ -45,6 +54,15 @@ export const READER_TOOLS = [
       },
       additionalProperties: false,
     },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "whatsapp_messages",
+    description: "Open one configured WhatsApp conversation and read its recent locally rendered messages.",
+    inputSchema: { type: "object", properties: {
+      chat: { type: "string", minLength: 1, maxLength: 200 },
+      maxItems: { type: "integer", minimum: 1, maximum: 100, default: 50 },
+    }, required: ["chat"], additionalProperties: false },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
@@ -88,25 +106,42 @@ function parseJsonOutput(stdout: string): unknown {
   }
 }
 
-async function runJsonCommand(command: string[]): Promise<unknown> {
-  const child = Bun.spawn(command, { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-  let timedOut = false;
-  const timeout = setTimeout(() => {
-    timedOut = true;
-    child.kill();
-  }, 30_000);
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ]);
-  clearTimeout(timeout);
-  if (timedOut) throw new Error("read adapter timed out");
-  if (exitCode !== 0) {
+async function runJsonCommand(command: string[], retries = 0): Promise<unknown> {
+  for (let attempt = 0; ; attempt++) {
+    const child = Bun.spawn(command, { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    let timedOut = false;
+    const timeout = setTimeout(() => { timedOut = true; child.kill(); }, 30_000);
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+    ]);
+    clearTimeout(timeout);
+    if (!timedOut && exitCode === 0) return parseJsonOutput(stdout);
+    if (attempt < retries) { await Bun.sleep(150); continue; }
+    if (timedOut) throw new Error("read adapter timed out");
     const detail = stderr.replace(/[\r\n]+/g, " ").trim().slice(0, 300);
     throw new Error(detail ? `read adapter failed: ${detail}` : `read adapter failed with exit code ${exitCode}`);
   }
-  return parseJsonOutput(stdout);
+}
+
+function validateThreadMessages(raw: unknown, source: "zalo" | "whatsapp", name: string, maxItems: number): JsonObject {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("thread reader returned invalid data");
+  const record = raw as JsonObject;
+  const nameField = source === "zalo" ? "contact" : "chat";
+  if (record.source !== source || record.pack !== `${source}-thread-v1` || record.scope !== "rendered-recent"
+    || record[nameField] !== name || !Array.isArray(record.messages) || record.messages.length > maxItems) {
+    throw new Error("thread reader returned data outside the requested bounds");
+  }
+  const messages = record.messages.map((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error("thread reader returned an invalid message");
+    const message = entry as JsonObject;
+    if (!["in", "out", "unknown"].includes(message.direction as string)
+      || typeof message.text !== "string" || message.text.length > 4_000
+      || typeof message.timestamp !== "string" || message.timestamp.length > 500) {
+      throw new Error("thread reader returned a message outside the requested bounds");
+    }
+    return { direction: message.direction, text: message.text, timestamp: message.timestamp };
+  });
+  return { source, pack: record.pack, scope: record.scope, [nameField]: name, messages };
 }
 
 function validateOutlookMessages(raw: unknown, storeIds: string[], maxItems: number): unknown[] {
@@ -191,7 +226,17 @@ async function callTool(name: unknown, rawArguments: unknown): Promise<unknown> 
     });
     const command = [process.execPath, "run", join(SCRIPT_DIR, "zalo-read.ts"), "--max-items", String(request.maxItems), "--port", String(request.port)];
     for (const contact of request.contacts) command.push("--contact", contact);
-    return runJsonCommand(command);
+    return runJsonCommand(command, 1);
+  }
+  if (name === "zalo_messages") {
+    allowOnly(args, ["contact", "maxItems"]);
+    const contact = args.contact, maxItems = args.maxItems ?? 50;
+    if (typeof contact !== "string" || !contact.trim() || contact.length > 200 || /[\r\n\0]/.test(contact)) throw new Error("contact must be a configured conversation name");
+    if (!Number.isInteger(maxItems) || (maxItems as number) < 1 || (maxItems as number) > 100) throw new Error("maxItems must be between 1 and 100");
+    const request = bindDesktopReadPolicy(await loadDesktopReaderPolicy(), { source: "zalo", contacts: [contact.trim()], maxItems: maxItems as number });
+    const raw = await runJsonCommand([process.execPath, "run", join(SCRIPT_DIR, "thread-read.ts"), "--source", "zalo",
+      "--name", request.contacts[0], "--max-items", String(request.maxItems), "--port", String(request.port)]);
+    return validateThreadMessages(raw, "zalo", request.contacts[0], request.maxItems);
   }
   if (name === "whatsapp_previews") {
     allowOnly(args, ["chats", "maxItems"]);
@@ -202,7 +247,17 @@ async function callTool(name: unknown, rawArguments: unknown): Promise<unknown> 
     });
     const command = [process.execPath, "run", join(SCRIPT_DIR, "whatsapp-read.ts"), "--max-items", String(request.maxItems), "--port", String(request.port)];
     for (const chat of request.chats) command.push("--chat", chat);
-    return runJsonCommand(command);
+    return runJsonCommand(command, 1);
+  }
+  if (name === "whatsapp_messages") {
+    allowOnly(args, ["chat", "maxItems"]);
+    const chat = args.chat, maxItems = args.maxItems ?? 50;
+    if (typeof chat !== "string" || !chat.trim() || chat.length > 200 || /[\r\n\0]/.test(chat)) throw new Error("chat must be a configured conversation name");
+    if (!Number.isInteger(maxItems) || (maxItems as number) < 1 || (maxItems as number) > 100) throw new Error("maxItems must be between 1 and 100");
+    const request = bindDesktopReadPolicy(await loadDesktopReaderPolicy(), { source: "whatsapp", chats: [chat.trim()], maxItems: maxItems as number });
+    const raw = await runJsonCommand([process.execPath, "run", join(SCRIPT_DIR, "thread-read.ts"), "--source", "whatsapp",
+      "--name", request.chats[0], "--max-items", String(request.maxItems), "--port", String(request.port)]);
+    return validateThreadMessages(raw, "whatsapp", request.chats[0], request.maxItems);
   }
   if (name === "legacy_history_search") {
     allowOnly(args, ["query", "maxItems"]);
