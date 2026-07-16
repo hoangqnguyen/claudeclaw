@@ -1,6 +1,6 @@
 import { mkdir, readFile, writeFile, realpath } from "fs/promises";
 import { dirname, join, resolve, sep } from "path";
-import { existsSync, writeFileSync, mkdirSync, readFileSync } from "fs";
+import { existsSync, writeFileSync, mkdirSync, readFileSync, readdirSync } from "fs";
 import {
   getSession,
   createSession,
@@ -63,6 +63,21 @@ function cleanSpawnEnv(): Record<string, string> {
     if (stripped.has(key)) continue;
     if (typeof value === "string") out[key] = value;
   }
+
+  if (process.platform === "win32" && process.env.LOCALAPPDATA) {
+    const binRoot = join(process.env.LOCALAPPDATA, "OpenAI", "Codex", "bin");
+    const helperDir = existsSync(binRoot)
+      ? readdirSync(binRoot, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => join(binRoot, entry.name))
+        .find((dir) => existsSync(join(dir, "codex-windows-sandbox-setup.exe")))
+      : undefined;
+    if (helperDir) {
+      const pathKey = Object.keys(out).find((key) => key.toLowerCase() === "path") ?? "Path";
+      out[pathKey] = [helperDir, out[pathKey]].filter(Boolean).join(";");
+    }
+  }
+
   return out;
 }
 
