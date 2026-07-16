@@ -36,7 +36,7 @@ export const READER_TOOLS = [
   },
   {
     name: "zalo_messages",
-    description: "Open one configured Zalo conversation and read its recent locally rendered messages.",
+    description: "Read one configured Zalo conversation through the fixed BrowserClaw adapter.",
     inputSchema: { type: "object", properties: {
       contact: { type: "string", minLength: 1, maxLength: 200 },
       maxItems: { type: "integer", minimum: 1, maximum: 100, default: 50 },
@@ -234,8 +234,8 @@ async function callTool(name: unknown, rawArguments: unknown): Promise<unknown> 
     if (typeof contact !== "string" || !contact.trim() || contact.length > 200 || /[\r\n\0]/.test(contact)) throw new Error("contact must be a configured conversation name");
     if (!Number.isInteger(maxItems) || (maxItems as number) < 1 || (maxItems as number) > 100) throw new Error("maxItems must be between 1 and 100");
     const request = bindDesktopReadPolicy(await loadDesktopReaderPolicy(), { source: "zalo", contacts: [contact.trim()], maxItems: maxItems as number });
-    const raw = await runJsonCommand([process.execPath, "run", join(SCRIPT_DIR, "thread-read.ts"), "--source", "zalo",
-      "--name", request.contacts[0], "--max-items", String(request.maxItems), "--port", String(request.port)]);
+    const raw = await runJsonCommand([process.execPath, "run", join(SCRIPT_DIR, "browserclaw-zalo-read.ts"),
+      "--name", request.contacts[0], "--max-items", String(request.maxItems)]);
     return validateThreadMessages(raw, "zalo", request.contacts[0], request.maxItems);
   }
   if (name === "whatsapp_previews") {

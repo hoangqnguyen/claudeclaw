@@ -125,6 +125,16 @@ describe("desktop read adapter policy", () => {
     expect(script).not.toContain("document.body");
   });
 
+  it("uses a fixed BrowserClaw adapter for virtualized Zalo threads", async () => {
+    const script = await Bun.file(join(import.meta.dir, "..", "..", "scripts", "integrations", "browserclaw-zalo-read.ts")).text();
+    expect(script).toContain('const MCP_URL = "http://127.0.0.1:9010/mcp"');
+    expect(script).toContain(".conv-item-title__name");
+    expect(script).toContain(".chat-message");
+    expect(script).toContain("không sử dụng zalo quá lâu");
+    expect(script).toContain('action: "close"');
+    expect(script).not.toContain("--selector");
+  });
+
   it("exposes only policy-bound reads and keeps discovery operator-only", async () => {
     const server = join(import.meta.dir, "..", "..", "scripts", "integrations", "readers-mcp.ts");
     const project = await mkdtemp(join(tmpdir(), "claudeclaw-readers-"));
