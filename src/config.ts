@@ -79,7 +79,16 @@ const DEFAULT_SETTINGS: Settings = {
     excludeWindows: [],
     forwardToTelegram: true,
   },
-  telegram: { token: "", allowedUserIds: [], listenChats: [], receiveEnabled: true, dmIsolation: "shared" },
+  telegram: {
+    token: "",
+    allowedUserIds: [],
+    listenChats: [],
+    receiveEnabled: true,
+    dmIsolation: "shared",
+    smartQueue: false,
+    quoteReplies: false,
+    busyMessage: "Codex is busy - your message is queued and will run after the current one finishes.",
+  },
   discord: { token: "", receiveEnabled: true, allowedUserIds: [], listenChannels: [], listenGuilds: [], allowedGuilds: [], imageOutputRoots: [], streaming: false },
   slack: { botToken: "", appToken: "", receiveEnabled: true, allowedUserIds: [], listenChannels: [], allowBots: [], allowBotIds: [] },
   security: { level: "moderate", allowedTools: [], disallowedTools: [], allowedJobProfiles: [], suppressedJobProfile: "", migrationPending: false },
@@ -119,6 +128,12 @@ export interface TelegramConfig {
    * - "perUser": each DM user gets their own isolated session.
    */
   dmIsolation: "shared" | "perUser";
+  /** Route self-contained messages to isolated parallel sessions while another message is running. */
+  smartQueue: boolean;
+  /** Reply to each inbound message with Telegram's native reply_parameters metadata. */
+  quoteReplies: boolean;
+  /** Immediate acknowledgement sent when another request is already running. */
+  busyMessage: string;
   /** Local whisper.cpp model for voice transcription. Default: "base.en".
    *  Supported values: tiny, base, small, medium, large-v3, large-v3-turbo (with or without .en suffix).
    *  Ignored when stt.baseUrl is configured. */
@@ -363,6 +378,11 @@ function parseSettings(
       listenChats: Array.isArray(raw.telegram?.listenChats) ? raw.telegram.listenChats.map(Number) : [],
       receiveEnabled: raw.telegram?.receiveEnabled !== false,
       dmIsolation: raw.telegram?.dmIsolation === "perUser" ? "perUser" : "shared",
+      smartQueue: raw.telegram?.smartQueue === true,
+      quoteReplies: raw.telegram?.quoteReplies === true,
+      busyMessage: typeof raw.telegram?.busyMessage === "string" && raw.telegram.busyMessage.trim()
+        ? raw.telegram.busyMessage.trim()
+        : "Codex is busy - your message is queued and will run after the current one finishes.",
       ...(typeof raw.telegram?.whisperModel === "string" && raw.telegram.whisperModel.trim()
         ? { whisperModel: raw.telegram.whisperModel.trim() }
         : {}),

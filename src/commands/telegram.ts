@@ -9,6 +9,7 @@ import { resetSession, resetFallbackSession, peekSession } from "../sessions";
 import { peekThreadSession, removeThreadSession } from "../sessionManager";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { findSessionJsonlPath } from "../sessionFiles";
 import { resolveSkillPrompt, listSkills } from "../skills";
 import { mkdir } from "node:fs/promises";
@@ -17,14 +18,16 @@ import { INBOX_DIR } from "../runtime-paths";
 import { isDeliverySuppressed } from "../delivery";
 import { isWizardTrigger, hasActiveWizard, handleWizardInput } from "./plugin-wizard";
 import { acquireTelegramPollingLease } from "../telegram-lease";
+import {
+  deterministicSmartQueueDecision,
+  TelegramBranchSequencer,
+  type PendingTelegramWork,
+  type SmartQueueDecision,
+} from "../telegram-smart-router";
 
 // --- Markdown → Telegram HTML conversion (ported from nanobot) ---
 
-function escapeTelegramHtml(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-export function markdownToTelegramHtml(text: string): string {
+function markdownToTelegramHtml(text: string): string {
   if (!text) return "";
 
   // 1. Extract and protect code blocks
@@ -41,55 +44,41 @@ export function markdownToTelegramHtml(text: string): string {
     return `\x00IC${inlineCodes.length - 1}\x00`;
   });
 
-  // 3. Protect Telegram MarkdownV2 escapes so they become literal characters
-  // after formatting instead of visible backslashes or accidental markup.
-  const escapedChars: string[] = [];
-  text = text.replace(/\\([_*\[\]()~`>#+\-=|{}.!\\])/g, (_m, char) => {
-    escapedChars.push(char);
-    return `\x00EC${escapedChars.length - 1}\x00`;
-  });
-
-  // 4. Strip markdown headers
+  // 3. Strip markdown headers
   text = text.replace(/^#{1,6}\s+(.+)$/gm, "$1");
 
-  // 5. Strip blockquotes
+  // 4. Strip blockquotes
   text = text.replace(/^>\s*(.*)$/gm, "$1");
 
-  // 6. Escape HTML special characters
-  text = escapeTelegramHtml(text);
+  // 5. Escape HTML special characters
+  text = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-  // 7. Links [text](url) — before bold/italic to handle nested cases
+  // 6. Links [text](url) — before bold/italic to handle nested cases
   text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
 
-  // 8. Bold CommonMark (**text**, __text__) and Telegram MarkdownV2 (*text*)
+  // 7. Bold **text** or __text__
   text = text.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
   text = text.replace(/__(.+?)__/g, "<b>$1</b>");
-  text = text.replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, "<b>$1</b>");
 
-  // 9. Italic _text_ (avoid matching inside words like some_var_name)
+  // 8. Italic _text_ (avoid matching inside words like some_var_name)
   text = text.replace(/(?<![a-zA-Z0-9])_([^_]+)_(?![a-zA-Z0-9])/g, "<i>$1</i>");
 
-  // 10. Strikethrough ~~text~~
+  // 9. Strikethrough ~~text~~
   text = text.replace(/~~(.+?)~~/g, "<s>$1</s>");
 
-  // 11. Bullet lists
+  // 10. Bullet lists
   text = text.replace(/^[-*]\s+/gm, "• ");
 
-  // 12. Restore inline code with HTML tags
+  // 11. Restore inline code with HTML tags
   for (let i = 0; i < inlineCodes.length; i++) {
-    const escaped = escapeTelegramHtml(inlineCodes[i]);
+    const escaped = inlineCodes[i].replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     text = text.replace(`\x00IC${i}\x00`, `<code>${escaped}</code>`);
   }
 
-  // 13. Restore code blocks with HTML tags
+  // 12. Restore code blocks with HTML tags
   for (let i = 0; i < codeBlocks.length; i++) {
-    const escaped = escapeTelegramHtml(codeBlocks[i]);
+    const escaped = codeBlocks[i].replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     text = text.replace(`\x00CB${i}\x00`, `<pre><code>${escaped}</code></pre>`);
-  }
-
-  // 14. Restore escaped MarkdownV2 punctuation as safe literal text.
-  for (let i = 0; i < escapedChars.length; i++) {
-    text = text.replace(`\x00EC${i}\x00`, escapeTelegramHtml(escapedChars[i]));
   }
 
   return text;
@@ -242,6 +231,44 @@ interface TelegramFile {
 }
 
 let telegramDebug = false;
+
+interface TelegramReplyContext {
+  chatId: number;
+  messageId: number;
+}
+
+interface TelegramReplyParameters {
+  reply_parameters?: {
+    message_id: number;
+    allow_sending_without_reply: boolean;
+  };
+}
+
+const telegramReplyContext = new AsyncLocalStorage<TelegramReplyContext>();
+
+function telegramReplyParameters(chatId: number): TelegramReplyParameters {
+  try {
+    if (!getSettings().telegram.quoteReplies) return {};
+  } catch {
+    // Some delivery-suppression paths intentionally run before settings are loaded.
+    return {};
+  }
+  const context = telegramReplyContext.getStore();
+  if (!context || context.chatId !== chatId) return {};
+  return {
+    reply_parameters: {
+      message_id: context.messageId,
+      allow_sending_without_reply: true,
+    },
+  };
+}
+
+function appendTelegramReplyParameters(form: FormData, chatId: number): void {
+  const replyParameters = telegramReplyParameters(chatId).reply_parameters;
+  if (replyParameters) {
+    form.append("reply_parameters", JSON.stringify(replyParameters));
+  }
+}
 
 function debugLog(message: string): void {
   if (!telegramDebug) return;
@@ -443,6 +470,7 @@ async function sendMessage(token: string, chatId: number, text: string, threadId
         text: html.slice(i, i + MAX_LEN),
         parse_mode: "HTML",
         ...(threadId ? { message_thread_id: threadId } : {}),
+        ...telegramReplyParameters(chatId),
       });
     } catch {
       // Fallback to plain text if HTML parsing fails
@@ -450,6 +478,7 @@ async function sendMessage(token: string, chatId: number, text: string, threadId
         chat_id: chatId,
         text: normalized.slice(i, i + MAX_LEN),
         ...(threadId ? { message_thread_id: threadId } : {}),
+        ...telegramReplyParameters(chatId),
       });
     }
   }
@@ -481,6 +510,7 @@ async function sendDocumentToChat(
   formData.append("chat_id", String(chatId));
   formData.append("document", file, fileName);
   if (threadId) formData.append("message_thread_id", String(threadId));
+  appendTelegramReplyParameters(formData, chatId);
 
   const res = await fetch(`${API_BASE}${token}/sendDocument`, {
     method: "POST",
@@ -571,6 +601,7 @@ function makeStreamCallback(
               chat_id: chatId,
               text: "⏳",
               ...(threadId ? { message_thread_id: threadId } : {}),
+              ...telegramReplyParameters(chatId),
             }
           );
           if (res.ok) {
@@ -672,6 +703,7 @@ async function sendVoiceMessage(token: string, chatId: number, voicePath: string
   const form = new FormData();
   form.append("chat_id", String(chatId));
   if (threadId) form.append("message_thread_id", String(threadId));
+  appendTelegramReplyParameters(form, chatId);
 
   const file = Bun.file(voicePath);
   form.append("voice", file, voicePath.split("/").pop() ?? "voice.ogg");
@@ -792,6 +824,7 @@ async function sendMessageWithButtons(
         parse_mode: "HTML",
         ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
         ...(threadId ? { message_thread_id: threadId } : {}),
+        ...telegramReplyParameters(chatId),
       });
     } catch {
       // Fallback to plain text if HTML parse fails
@@ -800,6 +833,7 @@ async function sendMessageWithButtons(
         text: normalized.slice(i, i + MAX_LEN),
         ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
         ...(threadId ? { message_thread_id: threadId } : {}),
+        ...telegramReplyParameters(chatId),
       });
     }
   }
@@ -1030,9 +1064,71 @@ function getTelegramSessionKey(
   return `tg:${chatId}`;
 }
 
+interface InFlightTelegramWork extends PendingTelegramWork {
+  sessionKey?: string;
+  syntheticSession: boolean;
+  createdAt: number;
+}
+
+const inFlightTelegramWork = new Map<string, InFlightTelegramWork[]>();
+const telegramBranchSequencer = new TelegramBranchSequencer();
+
+function telegramRoutingScope(
+  chatId: number,
+  threadId: number | undefined,
+  userId: number | undefined,
+): string {
+  return `${chatId}:${threadId ?? "dm"}:${userId ?? "unknown"}`;
+}
+
+function listInFlightTelegramWork(scope: string): InFlightTelegramWork[] {
+  return [...(inFlightTelegramWork.get(scope) ?? [])].sort((a, b) => a.createdAt - b.createdAt);
+}
+
+function trackInFlightTelegramWork(scope: string, work: InFlightTelegramWork): void {
+  const current = inFlightTelegramWork.get(scope) ?? [];
+  current.push(work);
+  inFlightTelegramWork.set(scope, current);
+}
+
+function untrackInFlightTelegramWork(scope: string, messageId: number): void {
+  const next = (inFlightTelegramWork.get(scope) ?? []).filter((work) => work.messageId !== messageId);
+  if (next.length === 0) {
+    inFlightTelegramWork.delete(scope);
+  } else {
+    inFlightTelegramWork.set(scope, next);
+  }
+}
+
+function hasInFlightTelegramBranch(sessionKey: string): boolean {
+  for (const work of inFlightTelegramWork.values()) {
+    if (work.some((item) => item.sessionKey === sessionKey)) return true;
+  }
+  return false;
+}
+
+async function chooseSmartQueueDecision(
+  incomingText: string,
+  pending: InFlightTelegramWork[],
+  replyToMessageId?: number,
+): Promise<SmartQueueDecision> {
+  const deterministic = deterministicSmartQueueDecision(incomingText, pending, replyToMessageId);
+  if (deterministic) return deterministic;
+
+  // Ambiguous messages preserve conversational correctness and ordering.
+  return { kind: "queue", messageId: pending[pending.length - 1].messageId };
+}
+
 // --- Message handler ---
 
 async function handleMessage(message: TelegramMessage): Promise<void> {
+  return telegramReplyContext.run(
+    { chatId: message.chat.id, messageId: message.message_id },
+    () => handleMessageWithReplyContext(message),
+  );
+}
+
+async function handleMessageWithReplyContext(message: TelegramMessage): Promise<void> {
   const config = getSettings().telegram;
   const userId = message.from?.id;
   const chatId = message.chat.id;
@@ -1350,6 +1446,54 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     return;
   }
 
+  const routingScope = telegramRoutingScope(chatId, threadId, userId);
+  const pendingWork = listInFlightTelegramWork(routingScope);
+  const wasBusy = isMainBusy() || pendingWork.length > 0;
+  const routingText = [
+    text.trim(),
+    hasImage ? "[image attachment]" : "",
+    hasVoice ? "[voice attachment]" : "",
+    hasDocument ? "[document attachment]" : "",
+    hasMedia ? "[media attachment]" : "",
+  ].filter(Boolean).join("\n");
+
+  let executionSessionKey = sessionKey;
+  let syntheticSession = false;
+
+  if (wasBusy) {
+    await sendMessage(config.token, chatId, config.busyMessage, threadId).catch(() => {});
+    if (config.smartQueue && pendingWork.length > 0) {
+      const decision = await chooseSmartQueueDecision(
+        routingText,
+        pendingWork,
+        message.reply_to_message?.message_id,
+      );
+      if (decision.kind === "parallel") {
+        executionSessionKey = `tg:auto:${chatId}:${threadId ?? "dm"}:${message.message_id}`;
+        syntheticSession = true;
+      } else {
+        const dependency = pendingWork.find((work) => work.messageId === decision.messageId)
+          ?? pendingWork[pendingWork.length - 1];
+        executionSessionKey = dependency.sessionKey;
+        syntheticSession = dependency.syntheticSession;
+      }
+      debugLog(
+        `Smart queue message=${message.message_id} route=${decision.kind} session=${executionSessionKey ?? "global"}`
+      );
+    }
+  }
+
+  const trackedWork: InFlightTelegramWork = {
+    messageId: message.message_id,
+    text: routingText,
+    sessionKey: executionSessionKey,
+    syntheticSession,
+    createdAt: Date.now(),
+  };
+  trackInFlightTelegramWork(routingScope, trackedWork);
+  const branchLease = telegramBranchSequencer.acquire(executionSessionKey);
+  await branchLease.wait;
+
   // Keep typing indicator alive while queued/running
   const typingInterval = setInterval(() => sendTyping(config.token, chatId, threadId), 4000);
 
@@ -1488,18 +1632,14 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
       );
     }
     const prefixedPrompt = promptParts.join("\n");
-    const busy = isMainBusy();
     const verbose = verboseChats.has(chatId);
     const modelOverride = chatModels.get(chatId);
     let result;
     let streamMsgId: number | null = null;
     let hadToolLines = false;
-    if (busy) {
-      await sendMessage(config.token, chatId, "⏳ Codex is busy — your message is queued and will run after the current one finishes. Use /fork for a quick parallel task, or /kill to cancel what's running.", threadId);
-    }
     {
       const stream = makeStreamCallback(config.token, chatId, threadId, { verbose });
-      result = await runUserMessage("telegram", prefixedPrompt, sessionKey, undefined, stream.onChunk, stream.onToolEvent, modelOverride);
+      result = await runUserMessage("telegram", prefixedPrompt, executionSessionKey, undefined, stream.onChunk, stream.onToolEvent, modelOverride);
       const streamResult = await stream.waitForStreamMsg();
       streamMsgId = streamResult.msgId;
       hadToolLines = streamResult.hadToolLines;
@@ -1600,6 +1740,16 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     await sendMessage(config.token, chatId, `Error: ${errMsg}`, threadId);
   } finally {
     clearInterval(typingInterval);
+    untrackInFlightTelegramWork(routingScope, message.message_id);
+    branchLease.release();
+    if (
+      syntheticSession
+      && executionSessionKey
+      && !hasInFlightTelegramBranch(executionSessionKey)
+    ) {
+      await removeThreadSession(executionSessionKey).catch(() => {});
+      await resetFallbackSession(undefined, executionSessionKey).catch(() => {});
+    }
   }
 }
 
