@@ -27,7 +27,11 @@ import {
 
 // --- Markdown → Telegram HTML conversion (ported from nanobot) ---
 
-function markdownToTelegramHtml(text: string): string {
+function escapeTelegramHtml(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+export function markdownToTelegramHtml(text: string): string {
   if (!text) return "";
 
   // 1. Extract and protect code blocks
@@ -44,41 +48,55 @@ function markdownToTelegramHtml(text: string): string {
     return `\x00IC${inlineCodes.length - 1}\x00`;
   });
 
-  // 3. Strip markdown headers
+  // 3. Protect Telegram MarkdownV2 escapes so they become literal characters
+  // after formatting instead of visible backslashes or accidental markup.
+  const escapedChars: string[] = [];
+  text = text.replace(/\\([_*\[\]()~`>#+\-=|{}.!\\])/g, (_m, char) => {
+    escapedChars.push(char);
+    return `\x00EC${escapedChars.length - 1}\x00`;
+  });
+
+  // 4. Strip markdown headers
   text = text.replace(/^#{1,6}\s+(.+)$/gm, "$1");
 
-  // 4. Strip blockquotes
+  // 5. Strip blockquotes
   text = text.replace(/^>\s*(.*)$/gm, "$1");
 
-  // 5. Escape HTML special characters
-  text = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  // 6. Escape HTML special characters
+  text = escapeTelegramHtml(text);
 
-  // 6. Links [text](url) — before bold/italic to handle nested cases
+  // 7. Links [text](url) — before bold/italic to handle nested cases
   text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
 
-  // 7. Bold **text** or __text__
+  // 8. Bold CommonMark (**text**, __text__) and Telegram MarkdownV2 (*text*)
   text = text.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
   text = text.replace(/__(.+?)__/g, "<b>$1</b>");
+  text = text.replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, "<b>$1</b>");
 
-  // 8. Italic _text_ (avoid matching inside words like some_var_name)
+  // 9. Italic _text_ (avoid matching inside words like some_var_name)
   text = text.replace(/(?<![a-zA-Z0-9])_([^_]+)_(?![a-zA-Z0-9])/g, "<i>$1</i>");
 
-  // 9. Strikethrough ~~text~~
+  // 10. Strikethrough ~~text~~
   text = text.replace(/~~(.+?)~~/g, "<s>$1</s>");
 
-  // 10. Bullet lists
+  // 11. Bullet lists
   text = text.replace(/^[-*]\s+/gm, "• ");
 
-  // 11. Restore inline code with HTML tags
+  // 12. Restore inline code with HTML tags
   for (let i = 0; i < inlineCodes.length; i++) {
-    const escaped = inlineCodes[i].replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const escaped = escapeTelegramHtml(inlineCodes[i]);
     text = text.replace(`\x00IC${i}\x00`, `<code>${escaped}</code>`);
   }
 
-  // 12. Restore code blocks with HTML tags
+  // 13. Restore code blocks with HTML tags
   for (let i = 0; i < codeBlocks.length; i++) {
-    const escaped = codeBlocks[i].replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const escaped = escapeTelegramHtml(codeBlocks[i]);
     text = text.replace(`\x00CB${i}\x00`, `<pre><code>${escaped}</code></pre>`);
+  }
+
+  // 14. Restore escaped MarkdownV2 punctuation as safe literal text.
+  for (let i = 0; i < escapedChars.length; i++) {
+    text = text.replace(`\x00EC${i}\x00`, escapeTelegramHtml(escapedChars[i]));
   }
 
   return text;
